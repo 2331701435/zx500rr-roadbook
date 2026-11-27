@@ -1,0 +1,106 @@
+name: Build 500RR iPhone IPA
+on:
+  push:
+    branches:
+      - 'build/carwithin-500rr-*'
+    paths:
+      - '.github/workflows/build-500rr-ipa.yml'
+      - 'ipa-500rr/CarWithin-500RR.patch'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  statuses: write
+
+jobs:
+  ipa:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - name: Link this commit to the build
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" -f state=pending \
+            -f context=500RR/IPA -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --silent
+      - name: Get 500RR patch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: input
+          persist-credentials: false
+          sparse-checkout: ipa-500rr
+      - name: Get official CarWithin sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: xmz28/CarWithin
+          ref: cffbf58513558f5ad3976c7497a57d0f3eab1494
+          path: CarWithin
+          persist-credentials: false
+      - name: Verify patch and source tree
+        working-directory: CarWithin
+        run: |
+          echo 'cb74c9cacf6cf4179690b0a3256937f03e8e09c732f9585b96c484922d61418f  ../input/ipa-500rr/CarWithin-500RR.patch' | shasum -a 256 -c -
+          git apply --index ../input/ipa-500rr/CarWithin-500RR.patch
+          test "$(git write-tree)" = bff1e9187f522f31531efb624b91b33d454c231f
+      - name: Build Release for iPhone
+        working-directory: CarWithin
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          python3 Tools/generate_project.py
+          xcodebuild -project TDSCarKit.xcodeproj -scheme TDSCarKit \
+            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/Derived" CODE_SIGNING_ALLOWED=NO \
+            PRODUCT_BUNDLE_IDENTIFIER=com.hanlinzhou.SameDeviceCarPlayPoC build
+      - name: Verify device binary and 500RR menu, then package IPA
+        run: |
+          app="$RUNNER_TEMP/Derived/Build/Products/Release-iphoneos/TDSCarKit.app"
+          test "$(xcrun lipo -archs "$app/TDSCarKit")" = arm64
+          xcrun vtool -show-build "$app/TDSCarKit" > "$RUNNER_TEMP/macho.txt"
+          grep -Eq 'platform[[:space:]]+IOS([[:space:]]|$)' "$RUNNER_TEMP/macho.txt"
+          plutil -convert json -o "$RUNNER_TEMP/en.json" "$app/en.lproj/Localizable.strings"
+          python3 - "$RUNNER_TEMP/en.json" <<'PY'
+          import json, sys
+          with open(sys.argv[1], encoding="utf-8") as f:
+              assert json.load(f)["张雪 500RR（2025 款）"] == "ZXMOTO 500RR (2025)"
+          PY
+          mkdir -p dist "$RUNNER_TEMP/500rr-package/Payload"
+          ditto "$app" "$RUNNER_TEMP/500rr-package/Payload/TDSCarKit.app"
+          ipa="$GITHUB_WORKSPACE/dist/CarWithin-1.0.6-18-500RR-unsigned.ipa"
+          (cd "$RUNNER_TEMP/500rr-package" && /usr/bin/zip -qry "$ipa" Payload)
+          python3 - "$ipa" <<'PY'
+          import plistlib, sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as ipa:
+              assert ipa.testzip() is None
+              root = "Payload/TDSCarKit.app/"
+              info = plistlib.loads(ipa.read(root + "Info.plist"))
+              assert info["CFBundleShortVersionString"] == "1.0.6" and info["CFBundleVersion"] == "18"
+              assert info["MinimumOSVersion"] == "16.0" and info["CFBundleSupportedPlatforms"] == ["iPhoneOS"]
+              assert info["CFBundleIdentifier"] == "com.hanlinzhou.SameDeviceCarPlayPoC"
+              assert ipa.getinfo(root + info["CFBundleExecutable"]).external_attr >> 16 & 0o111
+              assert root + "Assets.car" in ipa.namelist()
+          PY
+          (cd dist && shasum -a 256 *.ipa > SHA256SUMS.txt)
+      - name: Save IPA and SHA-256
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: CarWithin-500RR-iPhone
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+      - name: Run native motorcycle protocol tests
+        working-directory: CarWithin
+        run: bash Tools/test_motorcycle.sh
+      - name: Report build status
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ job.status }}
+        run: |
+          state=failure
+          if [ "$RESULT" = success ]; then state=success; fi
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" -f state="$state" \
+            -f context=500RR/IPA -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --silent

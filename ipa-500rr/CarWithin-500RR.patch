@@ -1,0 +1,1119 @@
+diff --git a/App/EryaConnection.swift b/App/EryaConnection.swift
+index 14d0234f19b05b2c517a85ad326a4b29326130ac..19b2f6f4db94d35ac8479fc642a4f9df9e13c1e8 100644
+--- a/App/EryaConnection.swift
++++ b/App/EryaConnection.swift
+@@ -1,14 +1,24 @@
+ import Foundation
+ 
+-/// Independent Erya JPEG session; deliberately does not probe Yunmo/OTA ports.
++/// Erya control and video TCP session. A vehicle profile selects the media protocol.
+ final class EryaConnection: @unchecked Sendable {
+     private let condition = NSCondition()
++    private let videoWriter = DispatchSemaphore(value: 1)
++    private var interruptedWrite = false // Protected by videoWriter.
+     private var control: TailingSocket?
+     private var video: TailingSocket?
+     private var closed = false
++    private var socketsReleased = false
++    private var started = false
+     private var failure: Error?
+     private var parameters: EryaProtocol.Parameters?
+     private var permit = false
++    private var h264Window: Data?
++    private var heartbeatStarted = false
++    private var peerMilliseconds: UInt32?
++    private var awaitingIDR = false
++    private var sentParameterSets: [Data] = []
++    private var windowTimer: DispatchSourceTimer?
+     private var lastReply = ProcessInfo.processInfo.systemUptime
+     private var began = ProcessInfo.processInfo.systemUptime
+     private var frames = 0
+@@ -16,14 +26,38 @@ final class EryaConnection: @unchecked Sendable {
+     init(log: @escaping (String) -> Void) { self.log = log }
+ 
+     func start(local: String, target: String, videoPort: UInt16 = 11111, controlPort: UInt16 = 11113) throws -> (Int, Int) {
++        let p = try negotiate(local: local, target: target, videoPort: videoPort, controlPort: controlPort,
++                              request: EryaProtocol.start(), window: nil)
++        return (p.width, p.height)
++    }
++
++    func startH264(local: String, target: String, videoPort: UInt16, controlPort: UInt16,
++                   sourceWidth: Int, sourceHeight: Int) throws -> EryaProtocol.Parameters {
++        let request = try EryaProtocol.h264Start(sourceWidth: sourceWidth, sourceHeight: sourceHeight)
++        let window = try EryaProtocol.windowSize(width: max(sourceWidth, sourceHeight), height: min(sourceWidth, sourceHeight))
++        return try negotiate(local: local, target: target, videoPort: videoPort, controlPort: controlPort,
++                             request: request, window: window)
++    }
++
++    private func negotiate(local: String, target: String, videoPort: UInt16, controlPort: UInt16,
++                           request: Data, window: Data?) throws -> EryaProtocol.Parameters {
++        condition.lock()
++        guard !closed else { condition.unlock(); throw TailingError.closed }
++        guard !started else { condition.unlock(); throw TailingError.protocolFailure("Erya 会话已经启动") }
++        started = true
++        h264Window = window
++        condition.unlock()
+         do {
+             let c = try connect(local: local, target: target, port: controlPort, isControl: true)
+             DispatchQueue.global(qos: .utility).async { [self] in receiveControl(c) }
+             let v = try connect(local: local, target: target, port: videoPort, isControl: false)
+             condition.lock(); began = ProcessInfo.processInfo.systemUptime; lastReply = began; condition.unlock()
+-            DispatchQueue.global(qos: .userInitiated).async { [self] in receiveVideo(v) }
++            DispatchQueue.global(qos: .userInitiated).async { [self] in receiveVideo(v, h264: window != nil) }
+             for attempt in 1...16 {
+-                try v.write(EryaProtocol.start())
++                if window != nil {
++                    condition.lock(); began = ProcessInfo.processInfo.systemUptime; condition.unlock()
++                }
++                try writeVideo(request, to: v)
+                 log("Erya start request \(attempt); awaiting OK parameters")
+                 condition.lock()
+                 let deadline = Date().addingTimeInterval(0.5)
+@@ -35,8 +69,15 @@ final class EryaConnection: @unchecked Sendable {
+                 if stopped { throw TailingError.closed }
+                 if let error { throw error }
+                 if let ready {
+-                    log("Erya negotiated \(ready.width)×\(ready.height) encoding=\(ready.encoding); JPEG ACK pacing")
+-                    return (ready.width, ready.height)
++                    if window != nil {
++                        try checkHealth()
++                        try c.write(EryaProtocol.timeSync())
++                        try checkHealth()
++                        log("Erya H.264 \(ready.width)×\(ready.height) \(ready.frameRate) fps, OK \(ready.bitRateKbps) kbps")
++                    } else {
++                        log("Erya negotiated \(ready.width)×\(ready.height) encoding=\(ready.encoding); JPEG ACK pacing")
++                    }
++                    return ready
+                 }
+             }
+             throw TailingError.timeout("Erya 未返回 OK 参数，请核对仪表互联页面、IP 和端口")
+@@ -99,19 +140,39 @@ final class EryaConnection: @unchecked Sendable {
+             }
+         } catch { fail(error) }
+     }
+-    private func receiveVideo(_ socket: TailingSocket) {
++    private func receiveVideo(_ socket: TailingSocket, h264: Bool) {
+         do {
+             while true {
+-                let reply = try EryaProtocol.read { try socket.readExactly($0, timeout: 15) }
++                // AVC peers can remain silent between feedback messages. Bound each partial message.
++                var firstRead = true
++                let reply = try EryaProtocol.read(h264Feedback: h264) { count in
++                    defer { firstRead = false }
++                    return try socket.readExactly(count, timeout: 15, waitForFirstByte: h264 && firstRead)
++                }
+                 condition.lock()
++                guard !closed, failure == nil else { condition.unlock(); return }
+                 switch reply {
+                 case .parameters(let p):
+-                    if p.encoding != 420 { failure = TailingError.protocolFailure("Erya 当前实验仅支持 JPEG 420，仪表返回 \(p.encoding)") }
+-                    else if let old = parameters, old != p { failure = TailingError.protocolFailure("Erya 参数改变，请重新连接") }
++                    if !h264 && p.encoding != 420 { failure = TailingError.protocolFailure("Erya 当前实验仅支持 JPEG 420，仪表返回 \(p.encoding)") }
++                    else if h264 && (!(1...120).contains(p.frameRate) || p.bitRateKbps < 1 ||
++                                      !(16...2560).contains(p.portraitWidth) || !(16...2560).contains(p.portraitHeight) ||
++                                      p.portraitWidth * p.portraitHeight > 4_194_304) {
++                        failure = TailingError.protocolFailure("Erya H.264 协商参数超出支持范围")
++                    } else if let old = parameters, h264 ? old != p :
++                                (old.width != p.width || old.height != p.height || old.encoding != p.encoding) {
++                        failure = TailingError.protocolFailure("Erya 参数改变，请重新连接")
++                    }
+                     else { parameters = p }
+                 case .event(let json):
+                     if json["ack"] != nil { permit = true }
+                     if json["ack"] != nil || json["ver"] != nil { lastReply = ProcessInfo.processInfo.systemUptime }
++                case .feedback(.version):
++                    heartbeatStarted = true
++                    lastReply = ProcessInfo.processInfo.systemUptime
++                case .feedback(.timestamp(let time)):
++                    peerMilliseconds = time == 0 ? nil : time
++                case .feedback(.ack), .feedback(.unknown), .touch:
++                    break
+                 }
+                 condition.broadcast(); let failed = failure != nil; condition.unlock()
+                 if failed { return }
+@@ -119,12 +180,47 @@ final class EryaConnection: @unchecked Sendable {
+         } catch { fail(error) }
+     }
+     private func fail(_ error: Error) {
+-        condition.lock(); if !closed && failure == nil { failure = error }; condition.broadcast(); condition.unlock()
++        condition.lock()
++        if !closed && failure == nil { failure = error }
++        windowTimer?.cancel()
++        windowTimer = nil
++        condition.broadcast()
++        condition.unlock()
++    }
++    private func writeVideo(_ data: Data, to socket: TailingSocket) throws {
++        videoWriter.wait()
++        defer { videoWriter.signal() }
++        try checkHealth()
++        do { try socket.write(data) }
++        catch {
++            // A failed write may already have sent part of its PDU.
++            interruptedWrite = true
++            fail(error)
++            throw error
++        }
++    }
++
++    /// The SDK starts this at its first frame and keeps reporting during encoder stalls and IDR recovery.
++    private func startWindowReports(_ window: Data, on socket: TailingSocket) {
++        condition.lock()
++        defer { condition.unlock() }
++        guard !closed, failure == nil, windowTimer == nil else { return }
++        let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
++        timer.schedule(deadline: .now() + 2, repeating: .seconds(2))
++        timer.setEventHandler { [weak self] in
++            guard let self else { return }
++            do { try self.writeVideo(window, to: socket) }
++            catch { self.fail(error) }
++        }
++        windowTimer = timer
++        timer.resume()
+     }
+     private func checkLocked() throws {
+         if closed { throw TailingError.closed }
+         if let failure { throw failure }
+-        if ProcessInfo.processInfo.systemUptime - lastReply > 12 { throw TailingError.timeout("Erya 等待仪表心跳或 ACK") }
++        if (h264Window == nil || heartbeatStarted) && ProcessInfo.processInfo.systemUptime - lastReply > 12 {
++            throw TailingError.timeout("Erya 等待仪表心跳或 ACK")
++        }
+     }
+     func checkHealth() throws { condition.lock(); defer { condition.unlock() }; try checkLocked() }
+     func waitWritable() throws {
+@@ -144,15 +240,86 @@ final class EryaConnection: @unchecked Sendable {
+         let elapsed = UInt32(truncatingIfNeeded: UInt64(max(0, ProcessInfo.processInfo.systemUptime - began) * 1000))
+         frames += 1; let count = frames
+         condition.unlock()
+-        try socket.write(EryaProtocol.jpeg(jpeg, milliseconds: elapsed))
++        try writeVideo(EryaProtocol.jpeg(jpeg, milliseconds: elapsed), to: socket)
+         if count == 1 || count % 100 == 0 { log("Erya JPEG sent frame=\(count) bytes=\(jpeg.count)") }
+     }
++
++    /// Called by the serial encoder consumer. Synchronous writes bound the number of in-flight pictures.
++    @discardableResult
++    func sendH264(parameterSets: [Data], picture: Data, isKeyFrame: Bool, resendParameterSets: Bool = false) throws -> Bool {
++        condition.lock()
++        do { try checkLocked() } catch { condition.unlock(); throw error }
++        guard let window = h264Window, parameters != nil, let socket = video else {
++            condition.unlock()
++            throw TailingError.protocolFailure("Erya H.264 尚未完成协商")
++        }
++        let now = ProcessInfo.processInfo.systemUptime
++        let milliseconds = UInt32(truncatingIfNeeded: UInt64(max(0, now - began) * 1000))
++        if let peerMilliseconds, abs(Int64(Int32(bitPattern: milliseconds &- peerMilliseconds))) > 2000 {
++            awaitingIDR = true
++        }
++        if sentParameterSets.isEmpty || resendParameterSets { awaitingIDR = true }
++        let firstWindow = windowTimer == nil
++        guard !awaitingIDR || isKeyFrame else {
++            condition.unlock()
++            if firstWindow {
++                try writeVideo(window, to: socket)
++                startWindowReports(window, on: socket)
++            }
++            return false
++        }
++        let sets = parameterSets.isEmpty ? sentParameterSets : parameterSets
++        guard !sets.isEmpty else {
++            condition.unlock()
++            throw TailingError.protocolFailure("Erya H.264 首个关键帧缺少参数集")
++        }
++        let writeSets = awaitingIDR || sets != sentParameterSets
++        awaitingIDR = false
++        condition.unlock()
++
++        // Keep this access unit together across periodic window reports and graceful shutdown.
++        var batch = Data()
++        if writeSets {
++            for set in sets { batch.append(try EryaProtocol.h264(set, milliseconds: milliseconds)) }
++        }
++        if firstWindow { batch.append(window) }
++        batch.append(try EryaProtocol.h264(picture, milliseconds: milliseconds))
++        try writeVideo(batch, to: socket)
++        if firstWindow { startWindowReports(window, on: socket) }
++        condition.lock()
++        sentParameterSets = sets
++        frames += 1
++        let count = frames
++        condition.unlock()
++        if count == 1 || count % 100 == 0 { log("Erya H.264 sent frame=\(count) bytes=\(picture.count)") }
++        return true
++    }
+     func close() {
+         condition.lock()
+-        guard !closed else { condition.unlock(); return }
++        if closed {
++            while !socketsReleased { condition.wait() }
++            condition.unlock()
++            return
++        }
+         closed = true; let c = control, v = video; control = nil; video = nil; permit = false
++        let syncingControl = h264Window != nil && frames == 0
++        windowTimer?.cancel()
++        windowTimer = nil
+         condition.broadcast(); condition.unlock()
+-        if let v { try? v.write(EryaProtocol.packet(5), timeout: 0.15); v.close() }
+-        c?.close()
++        if syncingControl { c?.close() }
++        if let v {
++            // After closed is set, all queued writers recheck it before touching the socket.
++            // If the outstanding write is stuck, abort it by shutting down the socket.
++            if videoWriter.wait(timeout: .now() + .milliseconds(150)) == .success {
++                if !interruptedWrite { try? v.write(EryaProtocol.packet(5), timeout: 0.15) }
++                videoWriter.signal()
++            }
++            v.close()
++        }
++        if !syncingControl { c?.close() }
++        condition.lock()
++        socketsReleased = true
++        condition.broadcast()
++        condition.unlock()
+     }
+ }
+diff --git a/App/EryaProtocol.swift b/App/EryaProtocol.swift
+index 51600bb8644a1dfe8603e2fef2da85274715b6eb..214312d51a0b7ef7e21d3bb531f1639ab69a7a7f 100644
+--- a/App/EryaProtocol.swift
++++ b/App/EryaProtocol.swift
+@@ -1,14 +1,19 @@
+ import Foundation
+ 
+-/// Erya wire format observed in KOVE Android 1.1.7. Experimental; no vehicle acceptance yet.
++/// Erya messages used by the JPEG and ZXMOTO AVC clients.
+ enum EryaProtocol {
+     static let maximumPayload = 2 * 1024 * 1024
+     struct Parameters: Equatable {
++        let portraitWidth: Int
++        let portraitHeight: Int
+         let width: Int
+         let height: Int
+-        let encoding: Int
++        let frameRate: Int
++        let bitRateKbps: Int
++        var encoding: Int { bitRateKbps } // Legacy JPEG client's name for the final word.
+     }
+-    enum Reply { case parameters(Parameters), event([String: Any]) }
++    enum H264Feedback: Equatable { case version, ack, timestamp(UInt32), unknown }
++    enum Reply { case parameters(Parameters), event([String: Any]), feedback(H264Feedback), touch(Data) }
+     static func packet(_ function: UInt8, payload: Data = Data()) -> Data {
+         precondition(payload.count <= maximumPayload)
+         var data = Data([0xaa, 0xbb, 0xcc, function, 0, 0, 0, 0])
+@@ -24,28 +29,91 @@ enum EryaProtocol {
+         return packet(4, payload: Data([UInt8(truncatingIfNeeded: short), UInt8(truncatingIfNeeded: short >> 8),
+                                        UInt8(truncatingIfNeeded: long), UInt8(truncatingIfNeeded: long >> 8)]))
+     }
++    static func h264Start(sourceWidth: Int, sourceHeight: Int) throws -> Data {
++        guard (1...65535).contains(sourceWidth), (1...65535).contains(sourceHeight) else {
++            throw TailingError.protocolFailure("Erya 源画布尺寸异常")
++        }
++        let short = min(sourceWidth, sourceHeight), long = max(sourceWidth, sourceHeight)
++        if long <= 2560 { return start(width: short, height: long) }
++        let scaled = (short * 2560 / long) & ~1
++        guard scaled > 0 else { throw TailingError.protocolFailure("Erya 源画布比例异常") }
++        return start(width: scaled, height: 2560)
++    }
++    static func windowSize(width: Int, height: Int) throws -> Data {
++        guard (1...65535).contains(width), (1...65535).contains(height) else {
++            throw TailingError.protocolFailure("Erya 窗口尺寸异常")
++        }
++        return packet(6, payload: Data([UInt8(truncatingIfNeeded: width), UInt8(width >> 8),
++                                        UInt8(truncatingIfNeeded: height), UInt8(height >> 8)]))
++    }
++    static func h264(_ bytes: Data, milliseconds: UInt32) throws -> Data {
++        let prefix: Int
++        if bytes.starts(with: [0, 0, 0, 1]) { prefix = 4 }
++        else if bytes.starts(with: [0, 0, 1]) { prefix = 3 }
++        else { throw TailingError.protocolFailure("Erya H.264 缺少 Annex B 起始码") }
++        guard bytes.count > prefix, bytes.count <= maximumPayload - 4 else {
++            throw TailingError.protocolFailure("Erya H.264 长度异常")
++        }
++        var body = Data(); appendLE(milliseconds, to: &body); body.append(bytes)
++        return packet(0, payload: body)
++    }
++    static func timeSync(date: Date = Date(), timeZone: TimeZone = .current) throws -> Data {
++        let offset = timeZone.secondsFromGMT(for: date) - Int(timeZone.daylightSavingTimeOffset(for: date))
++        let epoch = date.timeIntervalSince1970.rounded(.towardZero)
++        guard let seconds = Int64(exactly: epoch) else {
++            throw TailingError.protocolFailure("Erya 时间戳超出范围")
++        }
++        // Both substitutions are integers. Match the original control message byte-for-byte.
++        let json = Data(#"{"data":{"timeZone":"\#(offset / 3600)","timestamp":"\#(seconds)"},"fun":"time"}"#.utf8)
++        let length = UInt32(json.count)
++        var packet = Data([0x45, 0x59])
++        for shift in [24, 16, 8, 0] { packet.append(UInt8(truncatingIfNeeded: length >> shift)) }
++        packet.append(contentsOf: [0, 0, 0, 0])
++        packet.append(json)
++        return packet
++    }
+     static func jpeg(_ jpeg: Data, milliseconds: UInt32) throws -> Data {
+         guard !jpeg.isEmpty, jpeg.count <= maximumPayload - 4 else { throw TailingError.protocolFailure("Erya JPEG 长度异常") }
+         var body = Data(); appendLE(milliseconds, to: &body); body.append(jpeg)
+         return packet(7, payload: body)
+     }
+-    static func read(_ read: (Int) throws -> Data) throws -> Reply {
++    static func read(h264Feedback: Bool = false, _ read: (Int) throws -> Data) throws -> Reply {
+         let prefix = [UInt8](try read(2))
+         if prefix == [0x4f, 0x4b] {
+             let b = [UInt8](try read(11))
++            guard b.count == 11 else { throw TailingError.protocolFailure("Erya OK 参数不完整") }
+             func u16(_ i: Int) -> Int { Int(b[i]) | Int(b[i + 1]) << 8 }
+             let w = (u16(4) + 1) & ~1, h = (u16(6) + 1) & ~1
+             guard (16...2560).contains(w), (16...2560).contains(h), w * h <= 4_194_304 else {
+                 throw TailingError.protocolFailure("Erya 仪表尺寸异常")
+             }
+-            return .parameters(Parameters(width: w, height: h, encoding: u16(9)))
++            return .parameters(Parameters(portraitWidth: (u16(0) + 1) & ~1, portraitHeight: (u16(2) + 1) & ~1,
++                                          width: w, height: h, frameRate: Int(b[8]), bitRateKbps: u16(9)))
++        }
++        if prefix == [0x54, 0x50] {
++            let payload = try read(13)
++            guard payload.count == 13 else { throw TailingError.protocolFailure("Erya TP 不完整") }
++            return .touch(Data(prefix) + payload)
+         }
+         guard prefix == [0xaa, 0xbb] else { throw TailingError.protocolFailure("Erya 响应帧头不匹配（需要 OK 或 AA BB CC）") }
+         let header = [UInt8](try read(10))
+-        guard header[0] == 0xcc, header[1] == 0x0f else { throw TailingError.protocolFailure("Erya 响应功能不匹配") }
++        guard header.count == 10, header[0] == 0xcc, header[1] == 0x0f else { throw TailingError.protocolFailure("Erya 响应功能不匹配") }
+         let length = (0..<4).reduce(UInt32(0)) { $0 | UInt32(header[6 + $1]) << (8 * $1) }
+-        guard length > 0, length <= 4096 else { throw TailingError.protocolFailure("Erya 响应长度异常") }
++        guard length <= 4096, h264Feedback || length > 0 else { throw TailingError.protocolFailure("Erya 响应长度异常") }
+         let data = try read(Int(length))
++        guard data.count == Int(length) else { throw TailingError.protocolFailure("Erya 响应内容不完整") }
++        if h264Feedback {
++            // ZXMOTO checks 1...49 bytes for these substrings in this order.
++            guard (1...49).contains(data.count) else { return .feedback(.unknown) }
++            let text = String(decoding: data, as: UTF8.self)
++            if text.contains("ver") { return .feedback(.version) }
++            if text.contains("ack") { return .feedback(.ack) }
++            if text.contains("timestamp"), let object = try? JSONSerialization.jsonObject(with: data),
++               let value = (object as? [String: Any])?["timestamp"], let time = Int64(String(describing: value)) {
++                return .feedback(.timestamp(UInt32(truncatingIfNeeded: time)))
++            }
++            return .feedback(.unknown)
++        }
+         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+             throw TailingError.protocolFailure("Erya 响应 JSON 异常")
+         }
+@@ -54,6 +122,7 @@ enum EryaProtocol {
+     static func readControl(_ read: (Int) throws -> Data) throws -> [String: Any] {
+         guard try read(2) == Data([0x45, 0x59]) else { throw TailingError.protocolFailure("Erya 控制帧头不匹配") }
+         let h = [UInt8](try read(8))
++        guard h.count == 8 else { throw TailingError.protocolFailure("Erya 控制帧不完整") }
+         func be(_ offset: Int) -> Int { (0..<4).reduce(0) { ($0 << 8) | Int(h[offset + $1]) } }
+         let jsonLength = be(0), extraLength = be(4)
+         guard jsonLength > 0, jsonLength <= 65536, extraLength <= maximumPayload else {
+@@ -67,3 +136,22 @@ enum EryaProtocol {
+         return json
+     }
+ }
++
++extension EryaProtocol {
++    /// Parameter sets get individual Erya messages. Slices and SEI stay in one access unit.
++    static func splitEncoderOutput(_ data: Data) throws -> (parameterSets: [Data], picture: Data) {
++        let startCode = Data([0, 0, 0, 1])
++        var parameterSets: [Data] = []
++        var picture = Data()
++        for unit in try AnnexB.units(in: data) {
++            let type = unit[unit.startIndex] & 0x1f
++            if type == 7 || type == 8 {
++                parameterSets.append(startCode + unit)
++            } else {
++                picture.append(startCode)
++                picture.append(unit)
++            }
++        }
++        return (parameterSets, picture)
++    }
++}
+diff --git a/App/Localization/Localizable.xcstrings b/App/Localization/Localizable.xcstrings
+index 0252100fec045f11fa82f87af190d87f7dcb1628..97fa19c39b5c1cbe42d72828eb4d257623a9dcd2 100644
+--- a/App/Localization/Localizable.xcstrings
++++ b/App/Localization/Localizable.xcstrings
+@@ -22359,6 +22359,57 @@
+         }
+       }
+     },
++    "张雪" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "ZXMOTO"
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "张雪"
++          }
++        }
++      }
++    },
++    "张雪 500RR（2025 款）" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "ZXMOTO 500RR (2025)"
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "张雪 500RR（2025 款）"
++          }
++        }
++      }
++    },
++    "Erya · H.264 · 尺寸与帧率由仪表协商" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Erya · H.264 · Size and frame rate negotiated with the instrument"
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Erya · H.264 · 尺寸与帧率由仪表协商"
++          }
++        }
++      }
++    },
+     "凯越仪表" : {
+       "extractionState" : "manual",
+       "localizations" : {
+diff --git a/App/MotorcycleOutput.swift b/App/MotorcycleOutput.swift
+index 8599e62b9c8f10a348f0c7c7880291a17a324261..6a6aa9ffc2627b9f9504d6088d0d056f02a6e8db 100644
+--- a/App/MotorcycleOutput.swift
++++ b/App/MotorcycleOutput.swift
+@@ -14,6 +14,7 @@ final class MotorcycleOutput {
+     deinit { stop() }
+ 
+     func start(localAddress: String, targetAddress: String, device: UUID?, profile: MotorcycleProfile,
++               sourceWidth: Int, sourceHeight: Int,
+                eryaVideoPort: UInt16 = 11111, eryaControlPort: UInt16 = 11113,
+                onState: @escaping (String) -> Void, onLog: @escaping (String) -> Void,
+                requestKeyframe: @escaping () -> Void) {
+@@ -22,7 +23,7 @@ final class MotorcycleOutput {
+                            device: device, profile: profile, eryaVideoPort: eryaVideoPort, eryaControlPort: eryaControlPort,
+                            onState: onState, onLog: onLog, requestKeyframe: requestKeyframe)
+         session = next
+-        next.start()
++        next.start(sourceWidth: sourceWidth, sourceHeight: sourceHeight)
+     }
+ 
+     func append(_ data: Data, codec: VideoCodec, keyframe: Bool) {
+@@ -54,6 +55,7 @@ final class MotorcycleOutput {
+ 
+         private var encodeWidth: Int
+         private var encodeHeight: Int
++        private var encodeFPS: Int
+         private let erya: EryaConnection?
+         private let eryaVideoPort: UInt16
+         private let eryaControlPort: UInt16
+@@ -82,6 +84,7 @@ final class MotorcycleOutput {
+             self.profile = profile
+             self.encodeWidth = profile.width
+             self.encodeHeight = profile.height
++            self.encodeFPS = profile.fps
+             self.localAddress = localAddress; self.targetAddress = targetAddress; self.device = device
+             self.yunmo = profile.transport == .yunmo ? YunmoConnection(log: onLog) : nil
+             self.thinker = profile.transport == .thinkerRide ? ThinkerRideConnection(profile: profile, log: onLog) : nil
+@@ -91,12 +94,19 @@ final class MotorcycleOutput {
+             self.requestKeyframe = requestKeyframe
+         }
+ 
+-        func start() {
++        func start(sourceWidth: Int, sourceHeight: Int) {
+             report("正在连接\(profile.title)仪表…")
+             DispatchQueue.global(qos: .userInitiated).async { [self] in
+                 do {
+                     let size: (Int, Int)
+-                    if let erya { size = try erya.start(local: localAddress, target: targetAddress, videoPort: eryaVideoPort, controlPort: eryaControlPort) }
++                    let usesEryaH264 = profile == .zx500rr2025
++                    if usesEryaH264, let erya {
++                        let negotiated = try erya.startH264(local: localAddress, target: targetAddress,
++                            videoPort: eryaVideoPort, controlPort: eryaControlPort,
++                            sourceWidth: sourceWidth, sourceHeight: sourceHeight)
++                        size = (negotiated.width, negotiated.height)
++                        encodeFPS = negotiated.frameRate
++                    } else if let erya { size = try erya.start(local: localAddress, target: targetAddress, videoPort: eryaVideoPort, controlPort: eryaControlPort) }
+                     else if let shouqu { size = try shouqu.start() }
+                     else if let yunmo { size = try yunmo.start(local: localAddress, target: targetAddress) }
+                     else if let thinker, let device { size = try thinker.start(local: localAddress, target: targetAddress, device: device) }
+@@ -104,7 +114,7 @@ final class MotorcycleOutput {
+                     guard active else { return }
+                     encodeWidth = size.0; encodeHeight = size.1
+                     report("仪表已连接，等待 CarPlay 画面…")
+-                    var first = true
++                    var needsKeyframe = true
+                     var nextFrame = ProcessInfo.processInfo.systemUptime
+                     while active {
+                         try erya?.checkHealth(); try yunmo?.checkHealth(); try thinker?.checkHealth(); try shouqu?.checkHealth()
+@@ -112,9 +122,9 @@ final class MotorcycleOutput {
+                         if !ready { Thread.sleep(forTimeInterval: 0.05); continue }
+                         let remaining = nextFrame - ProcessInfo.processInfo.systemUptime
+                         if remaining > 0 { Thread.sleep(forTimeInterval: min(remaining, 0.04)); continue }
+-                        nextFrame = ProcessInfo.processInfo.systemUptime + 1.0 / Double(profile.fps)
++                        nextFrame = ProcessInfo.processInfo.systemUptime + 1.0 / Double(encodeFPS)
+                         guard active else { break }
+-                        if yunmo != nil || shouqu != nil || erya != nil {
++                        if yunmo != nil || shouqu != nil || (erya != nil && !usesEryaH264) {
+                             try yunmo?.waitWritable(); try erya?.waitWritable()
+                             let jpeg: Data? = try queue.sync {
+                                 guard active, let image = latest else { return nil }
+@@ -132,28 +142,37 @@ final class MotorcycleOutput {
+                             report("正在投屏 · \(encodeWidth)×\(encodeHeight) · JPEG · \(profile.fps) FPS")
+                             continue
+                         }
+-                        let result = queue.sync { () -> H264EncodedFrame? in
++                        var output = queue.sync { () -> (frame: H264EncodedFrame, startsStream: Bool)? in
+                             guard active, let image = latest else { return nil }
+-                            return encode(image, at: ProcessInfo.processInfo.systemUptime, forceKeyframe: first)
++                            return encode(image, at: ProcessInfo.processInfo.systemUptime, forceKeyframe: needsKeyframe)
+                         }
+-                        guard let result else {
+-                            // 仪表已经拉帧，这里保留请求，等一帧可编码画面用关键帧补上。
+-                            var recovered: H264EncodedFrame?
+-                            for _ in 0..<20 where active && recovered == nil {
++                        if output == nil {
++                            // 用新的关键帧恢复编码，正常和恢复后的输出走同一个发送入口。
++                            for _ in 0..<20 where active && output == nil {
+                                 Thread.sleep(forTimeInterval: 0.05)
+-                                recovered = queue.sync {
+-                                    guard let image = latest else { return nil }
++                                output = queue.sync {
++                                    guard active, let image = latest else { return nil }
+                                     return encode(image, at: ProcessInfo.processInfo.systemUptime, forceKeyframe: true)
+                                 }
+                             }
+-                            guard let recovered else { throw TailingError.timeout("等待 H.264 编码画面") }
+-                            try thinker?.send(recovered.data)
+-                            first = false
+-                            report("正在投屏 · \(encodeWidth)×\(encodeHeight) · H.264")
+-                            continue
+                         }
+-                        try thinker?.send(result.data)
+-                        first = false
++                        guard let output else {
++                            // A source format change discards the old image until the new IDR arrives.
++                            if usesEryaH264, queue.sync(execute: { latest == nil }) { continue }
++                            throw TailingError.timeout("等待 H.264 编码画面")
++                        }
++                        let frame = output.frame
++                        if usesEryaH264, let erya {
++                            let payload = frame.isKeyframe ? try EryaProtocol.splitEncoderOutput(frame.data)
++                                : (parameterSets: [Data](), picture: frame.data)
++                            let sent = try erya.sendH264(parameterSets: payload.parameterSets, picture: payload.picture,
++                                isKeyFrame: frame.isKeyframe, resendParameterSets: output.startsStream)
++                            needsKeyframe = !sent
++                            if !sent { continue }
++                        } else {
++                            try thinker?.send(frame.data)
++                            needsKeyframe = false
++                        }
+                         report("正在投屏 · \(encodeWidth)×\(encodeHeight) · H.264")
+                     }
+                 } catch {
+@@ -198,7 +217,10 @@ final class MotorcycleOutput {
+                 var picture: [Data] = []
+                 for unit in try AnnexB.units(in: data) {
+                     if VideoCodec.h264.parameterSet(unit) != nil {
+-                        if parameters.absorb(unit) { waitingForIDR = true }
++                        if parameters.absorb(unit) {
++                            waitingForIDR = true
++                            if profile == .zx500rr2025 { latest = nil }
++                        }
+                     } else { picture.append(unit) }
+                 }
+                 if waitingForIDR {
+@@ -208,6 +230,11 @@ final class MotorcycleOutput {
+                         return
+                     }
+                     decoder?.invalidate()
++                    if profile == .zx500rr2025 {
++                        // 同一 TCP 会话换源后，以新编码器的 SPS、PPS 和 IDR 重新开始。
++                        encoder?.invalidate()
++                        encoder = nil
++                    }
+                     decoder = try TailingH264Decoder(configuration: parameters.decoderConfigurationRecord(),
+                         output: { [weak self] image in
+                             guard let self else { return }
+@@ -238,29 +265,43 @@ final class MotorcycleOutput {
+             }
+         }
+ 
+-        private func encode(_ image: CVPixelBuffer, at now: Double, forceKeyframe: Bool) -> H264EncodedFrame? {
++        private func encode(_ image: CVPixelBuffer, at now: Double, forceKeyframe: Bool)
++            -> (frame: H264EncodedFrame, startsStream: Bool)? {
+             do {
++                let usesEryaH264 = profile == .zx500rr2025
++                let keyframeInterval = usesEryaH264 ? 2 : 1
+                 if encoder == nil {
+                     guard now - lastCodecFailure >= 0.5 else { return nil }
++                    // CarPlay 的独立导航画布对应原 App 的 second recorder。
++                    let bitrate = usesEryaH264 ? 4_000_000 : profile.width * profile.height * 3
++                    var level = kVTProfileLevel_H264_Baseline_AutoLevel
++                    if usesEryaH264 {
++                        level = (encodeWidth == 800 && encodeHeight == 400 && encodeFPS <= 30)
++                            ? kVTProfileLevel_H264_High_3_0 : kVTProfileLevel_H264_High_AutoLevel
++                    }
+                     encoder = try H264Encoder(width: encodeWidth, height: encodeHeight,
+-                                              fps: profile.fps, bitrate: profile.width * profile.height * 3) { [weak self] result in
++                                              fps: encodeFPS, bitrate: bitrate, profileLevel: level,
++                                              keyframeIntervalSeconds: keyframeInterval) { [weak self] result in
+                         guard let self else { return }
+                         self.lock.withLock { self.encoded = result }
+                     }
+                     lastKeyframe = -.infinity
+                 }
+                 guard let encoder else { return nil }
++                // 新编码器可能先回调丢帧，直到产出首个关键帧才清除参数集重发标记。
++                let startsStream = lastKeyframe == -.infinity
+                 let stamp = CMTime(seconds: now, preferredTimescale: 1_000_000)
+                 try encoder.encode(try fittedImage(image), presentationTime: stamp,
+-                                   forceKeyframe: forceKeyframe || now - lastKeyframe >= 1)
++                                   forceKeyframe: forceKeyframe || now - lastKeyframe >= Double(keyframeInterval))
+                 encoder.complete()
+                 let result = lock.withLock {
+                     defer { encoded = nil }
+                     return encoded
+                 }
+-                let frame = try result?.get()
+-                if frame?.isKeyframe == true { lastKeyframe = now }
+-                return frame
++                guard let frame = try result?.get() else { return nil }
++                if startsStream && !frame.isKeyframe { return nil }
++                if frame.isKeyframe { lastKeyframe = now }
++                return (frame, startsStream)
+             } catch H264EncoderError.frameDropped {
+                 return nil
+             } catch {
+diff --git a/App/MotorcycleProfile.swift b/App/MotorcycleProfile.swift
+index 42482be0c603b55a5320a0577c3155f8a211ee2f..d32a81e77d04ec264d3d0c9403bdefae000835db 100644
+--- a/App/MotorcycleProfile.swift
++++ b/App/MotorcycleProfile.swift
+@@ -4,11 +4,12 @@ import Foundation
+ enum MotorcycleProfile: String, CaseIterable {
+     case cfmoto700MT, cfmoto800MT, cfmoto675SRR, benelliTRK, vogeDS800X, zontes368E, zontes368G, zontes703RR, qjSRT550
+     case kove625X, moriniXCape1200, kove450Rally, kove800X, shouqu, koveInstrument
++    case zx500rr2025
+ 
+     enum Transport { case easyConn, yunmo, thinkerRide, shouqu, erya }
+     var transport: Transport {
+         switch self {
+-        case .koveInstrument: return .erya
++        case .koveInstrument, .zx500rr2025: return .erya
+         case .shouqu: return .shouqu
+         case .kove625X, .moriniXCape1200: return .yunmo
+         case .kove450Rally, .kove800X: return .thinkerRide
+@@ -21,24 +22,34 @@ enum MotorcycleProfile: String, CaseIterable {
+             .benelliTRK: "贝纳利 TRK 502/702/702X", .vogeDS800X: "无极 DS800X", .zontes368E: "升仕 368E",
+             .zontes368G: "升仕 368G", .zontes703RR: "升仕 703RR", .qjSRT550: "钱江 SRT550",
+             .kove625X: "凯越 625X", .moriniXCape1200: "摩托莫里尼 X-Cape 1200",
+-            .kove450Rally: "凯越 450 Rally", .kove800X: "凯越 800X", .shouqu: "首驱 480×208", .koveInstrument: "凯越仪表"]
++            .kove450Rally: "凯越 450 Rally", .kove800X: "凯越 800X", .shouqu: "首驱 480×208", .koveInstrument: "凯越仪表",
++            .zx500rr2025: "张雪 500RR（2025 款）"]
+         return CWL(names[self]!)
+     }
+     var menuTitle: String { self == .shouqu ? title : title + CWL("（实验）") }
+     var width: Int {
+         switch self { case .shouqu: return 960; case .kove625X, .koveInstrument: return 640; case .moriniXCape1200: return 1024
+-        case .kove450Rally: return 1280; case .kove800X: return 600; default: return 1280 }
++        case .zx500rr2025: return 800; case .kove450Rally: return 1280; case .kove800X: return 600; default: return 1280 }
+     }
+     var height: Int {
+         switch self { case .shouqu: return 416; case .kove625X, .koveInstrument: return 480; case .moriniXCape1200: return 464
+-        case .kove450Rally: return 640; case .kove800X: return 1024; default: return 720 }
++        case .zx500rr2025: return 400; case .kove450Rally: return 640; case .kove800X: return 1024; default: return 720 }
++    }
++    var fps: Int {
++        switch self {
++        case .shouqu: return 5
++        case .koveInstrument, .kove625X, .moriniXCape1200: return 10
++        default: return 30
++        }
+     }
+-    var fps: Int { transport == .shouqu ? 5 : (transport == .yunmo || transport == .erya) ? 10 : 30 }
+     var defaultAddress: String { transport == .yunmo ? "192.168.4.1" : "" }
+     var byteCatBLE: Bool { self == .kove450Rally }
+     var detail: String {
+         switch transport {
+-        case .erya: return CWL("Erya · JPEG · 目标 10 FPS · 尺寸由仪表协商")
++        case .erya:
++            return self == .zx500rr2025
++                ? CWL("Erya · H.264 · 尺寸与帧率由仪表协商")
++                : CWL("Erya · JPEG · 目标 10 FPS · 尺寸由仪表协商")
+         case .shouqu: return CWL("480×208 · JPEG · 目标 5 FPS · 仪表逐帧拉取")
+         case .easyConn: return CWL("EasyConn / PXC · H.264 · 尺寸由仪表协商")
+         case .yunmo: return CWL("Yunmo · JPEG · 目标 10 FPS · 尺寸由仪表协商")
+diff --git a/App/NativeReceiver.swift b/App/NativeReceiver.swift
+index 10b33d571c80f5f16b0e8c0d7b35d9a8d1a8639b..d5370ea52e508133d054d4efe0ecaeb168c2a5c6 100644
+--- a/App/NativeReceiver.swift
++++ b/App/NativeReceiver.swift
+@@ -176,6 +176,8 @@ final class NativeReceiver {
+                     let target = address.isEmpty ? (PxcConnection.gateway(for: configuration.address) ?? profile.defaultAddress) : address
+                     self.motorcycle.start(localAddress: configuration.address, targetAddress: target,
+                         device: configuration.motorcycleBluetoothID, profile: profile,
++                        sourceWidth: configuration.tailingPhoneInfo?.width ?? configuration.width,
++                        sourceHeight: configuration.tailingPhoneInfo?.height ?? configuration.height,
+                         eryaVideoPort: configuration.eryaVideoPort, eryaControlPort: configuration.eryaControlPort,
+                         onState: state, onLog: log, requestKeyframe: keyframe)
+                 }
+diff --git a/App/NinebotH264Encoder.swift b/App/NinebotH264Encoder.swift
+index 9d03ac3846215e8442c5caeb70dc27ce21858258..b3994690684a8abf292929d812aa426944741a5c 100644
+--- a/App/NinebotH264Encoder.swift
++++ b/App/NinebotH264Encoder.swift
+@@ -108,6 +108,7 @@ final class H264Encoder {
+ 
+     init(width: Int, height: Int, fps: Int, bitrate: Int, prioritizeQuality: Bool = false,
+          profileLevel: CFString = kVTProfileLevel_H264_Baseline_AutoLevel,
++         keyframeIntervalSeconds: Int = 1,
+          output: @escaping (Result<H264EncodedFrame, Error>) -> Void) throws {
+         self.fps = fps
+         self.prioritizeQuality = prioritizeQuality
+@@ -142,7 +143,7 @@ final class H264Encoder {
+         guard status == noErr, let created else { throw H264EncoderError.create(status) }
+         session = created
+         do {
+-            try configure(created, bitrate: bitrate, profileLevel: profileLevel)
++            try configure(created, bitrate: bitrate, profileLevel: profileLevel, keyframeIntervalSeconds: keyframeIntervalSeconds)
+         } catch {
+             VTCompressionSessionInvalidate(created)
+             session = nil
+@@ -150,17 +151,15 @@ final class H264Encoder {
+         }
+     }
+ 
+-    private func configure(_ created: VTCompressionSession, bitrate: Int, profileLevel: CFString) throws {
++    private func configure(_ created: VTCompressionSession, bitrate: Int, profileLevel: CFString, keyframeIntervalSeconds: Int) throws {
+         do {
+             try set(kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+             try set(kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+             try set(kVTCompressionPropertyKey_ProfileLevel, value: profileLevel)
+             try set(kVTCompressionPropertyKey_AverageBitRate, value: bitrate as CFNumber)
+             try set(kVTCompressionPropertyKey_ExpectedFrameRate, value: fps as CFNumber)
+-            // 关键帧节奏由 MirrorSession 每 0.5 秒强制请求（与官方 iOS 抓包、Android 版一致）；
+-            // 这里的 1 秒只是兜底，避免两套计时错开导致每秒 3–4 个关键帧
+-            try set(kVTCompressionPropertyKey_MaxKeyFrameInterval, value: fps as CFNumber)
+-            try set(kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: 1 as CFNumber)
++            try set(kVTCompressionPropertyKey_MaxKeyFrameInterval, value: (fps * keyframeIntervalSeconds) as CFNumber)
++            try set(kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: keyframeIntervalSeconds as CFNumber)
+             // 硬上限等于平均码率时，每秒一次的关键帧会把预算吃光，紧随其后的帧被丢弃，
+             // 表现为每秒卡顿一下。留 1.5 倍余量吸收关键帧峰值。
+             let byteLimit = max(1, bitrate * 3 / 2 / 8)
+diff --git a/App/ReceiverViewController.swift b/App/ReceiverViewController.swift
+index e55e91d9390f403da97f91c5b5a51ce68f80772d..0b94505f59db5a6c2446caf8efa176f7196066b9 100644
+--- a/App/ReceiverViewController.swift
++++ b/App/ReceiverViewController.swift
+@@ -277,9 +277,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+     private let headUnitOutput = ChoiceMenu(items: HeadUnitOutput.menuOrder.map(\.title))
+     private enum HeadUnitOutput: Int {
+         // Persisted in headUnitOutputV2. Append new modes after existing values.
+-        case browser, carLife, airPlay, tailing, ninebot, zeeho, ninebotSeven, ninebot43, zeehoSEPlus, zeehoAE2, cfmoto5, cfmoto62, cfmoto700MT, cfmoto800MT, cfmoto675SRR, benelliTRK, vogeDS800X, zontes368E, zontes368G, zontes703RR, qjSRT550, kove625X, moriniXCape1200, kove450Rally, kove800X, shouqu, zeehoAE4i, koveInstrument
++        case browser, carLife, airPlay, tailing, ninebot, zeeho, ninebotSeven, ninebot43, zeehoSEPlus, zeehoAE2, cfmoto5, cfmoto62, cfmoto700MT, cfmoto800MT, cfmoto675SRR, benelliTRK, vogeDS800X, zontes368E, zontes368G, zontes703RR, qjSRT550, kove625X, moriniXCape1200, kove450Rally, kove800X, shouqu, zeehoAE4i, koveInstrument, zx500rr2025
+         // Display order is independent of the persisted raw values above.
+-        static let menuOrder: [Self] = [.browser, .carLife, .airPlay, .ninebot43, .ninebot, .ninebotSeven, .tailing, .zeeho, .zeehoSEPlus, .zeehoAE2, .zeehoAE4i, .cfmoto5, .cfmoto62, .cfmoto700MT, .cfmoto800MT, .cfmoto675SRR, .shouqu, .benelliTRK, .vogeDS800X, .zontes368E, .zontes368G, .zontes703RR, .qjSRT550, .kove625X, .koveInstrument, .moriniXCape1200, .kove450Rally, .kove800X]
++        static let menuOrder: [Self] = [.browser, .carLife, .airPlay, .ninebot43, .ninebot, .ninebotSeven, .tailing, .zeeho, .zeehoSEPlus, .zeehoAE2, .zeehoAE4i, .cfmoto5, .cfmoto62, .cfmoto700MT, .cfmoto800MT, .cfmoto675SRR, .shouqu, .benelliTRK, .vogeDS800X, .zontes368E, .zontes368G, .zontes703RR, .qjSRT550, .kove625X, .koveInstrument, .moriniXCape1200, .kove450Rally, .kove800X, .zx500rr2025]
+         var menuIndex: Int { Self.menuOrder.firstIndex(of: self)! }
+         var title: String {
+             switch self {
+@@ -332,6 +332,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+             case .kove450Rally: return .kove450Rally
+             case .kove800X: return .kove800X
+             case .koveInstrument: return .koveInstrument
++            case .zx500rr2025: return .zx500rr2025
+             case .shouqu: return .shouqu
+             default: return nil
+             }
+@@ -2227,7 +2228,7 @@ extension ReceiverViewController {
+             (CWL("贝纳利"), [.benelliTRK]), (CWL("无极"), [.vogeDS800X]),
+             (CWL("升仕"), [.zontes368E, .zontes368G, .zontes703RR]),
+             (CWL("钱江"), [.qjSRT550]), (CWL("凯越"), [.kove625X, .koveInstrument, .kove450Rally, .kove800X]),
+-            (CWL("摩托莫里尼"), [.moriniXCape1200])
++            (CWL("摩托莫里尼"), [.moriniXCape1200]), (CWL("张雪"), [.zx500rr2025])
+         ]
+         headUnitOutput.groups = brands.map { ChoiceMenu.Group(title: $0.0, indices: $0.1.map(\.menuIndex)) }
+ 
+diff --git a/Tools/Erya500RRFixtures.swift b/Tools/Erya500RRFixtures.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..b5ca584f2bbc9a463e0a20e0d1f54e16c6632a64
+--- /dev/null
++++ b/Tools/Erya500RRFixtures.swift
+@@ -0,0 +1,117 @@
++import Foundation
++
++// Independent application payloads from capture_B_203531.pcap, records 455–494.
++// SHA-256 50fee68c78ae5acea34edc31c695585ae813ff85c37aad610108e1005ba7499e
++enum Erya500RRFixtures {
++    enum Mismatch: Error { case check(String), shortRead }
++
++    static func expect(_ value: @autoclosure () throws -> Bool, _ label: String) throws {
++        if try !value() { throw Mismatch.check(label) }
++    }
++
++    static func hex(_ input: String) -> Data {
++        var result = Data()
++        var start = input.startIndex
++        while start != input.endIndex {
++            let end = input.index(start, offsetBy: 2)
++            result.append(UInt8(input[start..<end], radix: 16)!)
++            start = end
++        }
++        return result
++    }
++
++    static let record455 = hex("aabbcc040000000004000000c804000a")
++    static let record456 = hex("4f4b20039001200390011ed007")
++    static let record479 = hex("45590000003f000000007b2264617461223a7b2274696d655a6f6e65223a2238222c2274696d657374616d70223a2231373935373832393437227d2c2266756e223a2274696d65227d")
++    static let record485 = hex("aabbcc00000000001900000022030000000000016764001eacb406419d3505060506d0a135")
++    static let record486 = hex("aabbcc00000000000d000000220300000000000168ee06f2c0")
++    static let record487 = hex("aabbcc060000000004000000c00ba005")
++    static let record492 = hex("aabbcc000000000069000000620300000000000165b8415fec837a5c2107f82e3637dd31e15940815bdc443dc95f0500000300000300000300000302decfeb706b40000de00df01e2047c0b402780c002dc0f004881880000003000003000003000003000003000003000003000003000003000808")
++    static let record494 = hex("aabbcc000000000054000000840300000000000141e223bfb8fe880a5630aa3800d685e2e9fa6cbd835f6033bc9129aabfaabcca9cba07cc20ca6a8e199a80be4d375a358ab29d98165b5d7dd9a44854265be8341c9ebe0689100325824b61c0")
++
++    static func run() throws {
++        try expect(EryaProtocol.h264Start(sourceWidth: 1440, sourceHeight: 3008) == record455, "B#455 screen dimensions")
++        try expect(EryaProtocol.windowSize(width: 3008, height: 1440) == record487, "B#487 window dimensions")
++        let at = Date(timeIntervalSince1970: 1795782947)
++        try expect(EryaProtocol.timeSync(date: at, timeZone: TimeZone(secondsFromGMT: 28800)!) == record479, "B#479 time sync")
++        let samples: [(Data, UInt32)] = [(record485, 802), (record486, 802), (record492, 866), (record494, 900)]
++        for (expected, tick) in samples {
++            let actual = try EryaProtocol.h264(Data(expected.dropFirst(16)), milliseconds: tick)
++            try expect(actual == expected, "B function 0 media at \(tick)")
++        }
++
++        let sps = Data(record485.dropFirst(16)), pps = Data(record486.dropFirst(16))
++        let idr = Data(record492.dropFirst(16))
++        let split = try EryaProtocol.splitEncoderOutput(sps + pps + idr)
++        try expect(split.parameterSets == [sps, pps] && split.picture == idr, "VideoToolbox IDR with parameter sets")
++        let slices = try EryaProtocol.splitEncoderOutput(hex("000001060700000165880000014188"))
++        try expect(slices.parameterSets.isEmpty && slices.picture == hex("000000010607000000016588000000014188"), "SEI and both slices stay together")
++        let configOnly = try EryaProtocol.splitEncoderOutput(sps + pps)
++        try expect(configOnly.parameterSets == [sps, pps] && configOnly.picture.isEmpty, "config-only buffer")
++        var rejected = false
++        do { _ = try EryaProtocol.splitEncoderOutput(hex("010203")) } catch { rejected = true }
++        try expect(rejected, "missing Annex B start code")
++        let wrapPacket = try EryaProtocol.h264(idr, milliseconds: UInt32.max)
++        try expect(wrapPacket[12..<16] == Data(repeating: 255, count: 4), "LE32 upper boundary")
++
++        // Same byte stream can contain a TP followed immediately by OK and feedback.
++        let ackBody = Data(#"{"ack":1}"#.utf8)
++        let feedback = hex("aabbcc0f0000000009000000") + ackBody
++        let stream = Data("TP".utf8) + Data(repeating: 0, count: 13) + record456 + feedback
++        var pos = 0
++        func read(_ n: Int) throws -> Data {
++            guard n >= 0, pos + n <= stream.count else { throw Mismatch.shortRead }
++            defer { pos += n }
++            return Data(stream[pos..<pos+n])
++        }
++        guard case .touch = try EryaProtocol.read(read) else { throw Mismatch.check("TP framing") }
++        guard case .parameters(let p) = try EryaProtocol.read(read) else { throw Mismatch.check("B#456 OK") }
++        try expect(p.portraitWidth == 800 && p.portraitHeight == 400 && p.width == 800 && p.height == 400, "B#456 portrait and landscape")
++        try expect(p.frameRate == 30 && p.bitRateKbps == 2000, "B#456 fps and bitrate")
++        guard case .event(let event) = try EryaProtocol.read(read) else { throw Mismatch.check("0x0f feedback") }
++        try expect(event["ack"] as? Int == 1 && pos == stream.count, "joined stream consumed exactly")
++
++        let texts: [(String, EryaProtocol.H264Feedback)] = [
++            ("ver", .version), (#"{"fun":"ver"}"#, .version), ("ack", .ack),
++            (#"{"ack":1,"timestamp":"77","ver":1}"#, .version),
++            (#"{"ack":1,"timestamp":"77"}"#, .ack), (#"{"timestamp":"77"}"#, .timestamp(77)),
++            (#"{"timestamp":0}"#, .timestamp(0)), ("timestamp?", .unknown), ("?", .unknown),
++            (String(repeating: "x", count: 46) + "ver", .version),
++            (String(repeating: "x", count: 47) + "ver", .unknown), ("", .unknown)
++        ]
++        var textStream = Data()
++        for (text, _) in texts { textStream.append(EryaProtocol.packet(15, payload: Data(text.utf8))) }
++        textStream.append(record456)
++        var offset = 0
++        func readText(_ n: Int) throws -> Data {
++            guard offset + n <= textStream.count else { throw Mismatch.shortRead }
++            defer { offset += n }
++            return Data(textStream[offset..<offset+n])
++        }
++        for (_, expected) in texts {
++            guard case .feedback(let actual) = try EryaProtocol.read(h264Feedback: true, readText) else {
++                throw Mismatch.check("500RR feedback framing")
++            }
++            try expect(actual == expected, "500RR feedback precedence or size")
++        }
++        guard case .parameters = try EryaProtocol.read(h264Feedback: true, readText), offset == textStream.count else {
++            throw Mismatch.check("unknown bounded AVC feedback consumed before next OK")
++        }
++
++        // Exercise the existing KOVE JPEG wire separately from the 500RR path.
++        try expect(EryaProtocol.start() == hex("aabbcc040000000004000000e0018002"), "legacy start")
++        try expect(EryaProtocol.jpeg(hex("ffd8ffd9"), milliseconds: 1) == hex("aabbcc07000000000800000001000000ffd8ffd9"), "legacy JPEG")
++    }
++}
++
++#if ERYA_FIXTURE_STANDALONE
++// TailingError normally lives with the other motorcycle protocol families.
++enum TailingError: Error { case protocolFailure(String) }
++
++@main struct EryaFixtureMain {
++    static func main() throws {
++        try Erya500RRFixtures.run()
++        print("PASS captured 500RR fixtures, Annex B boundaries, coalesced replies and JPEG compatibility")
++    }
++}
++#endif
+diff --git a/Tools/MotorcycleProtocolSmoke.swift b/Tools/MotorcycleProtocolSmoke.swift
+index d1d2248d118459d6fbfdc09c4e49c75583ca56f0..f5a4c0aae2f1eb36a1aebcc1547b33a21f4028d3 100644
+--- a/Tools/MotorcycleProtocolSmoke.swift
++++ b/Tools/MotorcycleProtocolSmoke.swift
+@@ -21,7 +21,7 @@ final class ThinkerRideBLE {
+ }
+ @main struct MotorcycleProtocolTests {
+     static func main() throws {
+-        try expect(MotorcycleProfile.allCases.count == 15, "profile list")
++        try expect(MotorcycleProfile.allCases.count == 16, "profile list including 500RR")
+         try expect(MotorcycleProfile.kove625X.transport == .yunmo && MotorcycleProfile.kove450Rally.transport == .thinkerRide, "KOVE transports isolated")
+         try expect(MotorcycleProfile.kove450Rally.byteCatBLE && !MotorcycleProfile.kove800X.byteCatBLE, "BLE dialect per model")
+         try expect(MotorcycleProfile.benelliTRK.pxcProfile.discoversEasyConn, "new EasyConn discovery gated")
+@@ -67,6 +67,8 @@ final class ThinkerRideBLE {
+         let objects = stream.append(Data("result\",\"result\":1}{\"a\":\"}\\\"\"}".utf8))
+         try expect(objects.count == 2 && (objects[0]["result"] as? Int) == 1, "fragment assembly and escaped quote")
+         try eryaFlow()
++        try Erya500RRFixtures.run()
++        try eryaH264Flow()
+         try socketFlow()
+         try thinkerFlow()
+         print("PASS motorcycle: Erya/Yunmo wire fixtures, bounds, JPEG, BLE framing, TCP negotiation, ACK backpressure, cancellation")
+@@ -137,6 +139,115 @@ final class ThinkerRideBLE {
+         try expect(cancelled.wait(timeout: .now() + 2) == .success, "Erya cancellation wakes producer")
+         try expect(done.wait(timeout: .now() + 3) == .success && peerError.get() == nil && sendError.get() == nil, "Erya TCP teardown")
+     }
++    static func eryaH264Flow() throws {
++        let control = try TailingSocket.listening(localIP: "127.0.0.1", port: 0)
++        let video = try TailingSocket.listening(localIP: "127.0.0.1", port: 0)
++        defer { control.close(); video.close() }
++        let connection = EryaConnection(log: { _ in })
++        defer { connection.close() }
++        let feedbackSent = DispatchSemaphore(value: 0), received = DispatchSemaphore(value: 0)
++        let idleReport = DispatchSemaphore(value: 0), recovered = DispatchSemaphore(value: 0)
++        let failure = Box<Error?>(nil)
++        let f = Erya500RRFixtures.self
++        let sps = Data(f.record485.dropFirst(16)), pps = Data(f.record486.dropFirst(16))
++        let idr = Data(f.record492.dropFirst(16)), p = Data(f.record494.dropFirst(16))
++
++        DispatchQueue.global().async {
++            defer { received.signal() }
++            do {
++                let c = try control.accept(remoteIP: "127.0.0.1")
++                defer { c.close() }
++                let v = try video.accept(remoteIP: "127.0.0.1")
++                defer { v.close() }
++                try expect(v.readExactly(16) == f.record455, "H.264 start on media socket")
++                let tp = Data("TP".utf8) + Data(repeating: 0, count: 13)
++                try v.write(tp + f.record456.prefix(1))
++                try v.write(Data(f.record456.dropFirst()))
++                let synced = try EryaProtocol.readControl { try c.readExactly($0, timeout: 4) }
++                try expect(synced["fun"] as? String == "time", "H.264 control time")
++                func nextPacket() throws -> (UInt8, Data) {
++                    let header = [UInt8](try v.readExactly(12, timeout: 5))
++                    try expect(header.prefix(3).elementsEqual([0xaa, 0xbb, 0xcc]), "media magic")
++                    let size = (0..<4).reduce(0) { $0 | Int(header[8+$1]) << ($1*8) }
++                    try expect(size <= 4096, "test media length")
++                    return (header[3], size > 0 ? try v.readExactly(size, timeout: 5) : Data())
++                }
++                func checkMedia(_ bytes: Data) throws {
++                    let (fn, body) = try nextPacket()
++                    try expect(fn == 0 && body.count == 4 + bytes.count && body.dropFirst(4) == bytes, "one encoded output per media packet")
++                }
++                try checkMedia(sps)
++                try checkMedia(pps)
++                let (fn, firstSize) = try nextPacket()
++                try expect(fn == 6 && firstSize == f.record487.suffix(4), "first size before IDR")
++                try checkMedia(idr)
++                try checkMedia(p) // The peer has never granted a JPEG ACK permit.
++                try checkMedia(idr) // Unchanged sets on a regular IDR.
++                try checkMedia(sps); try checkMedia(pps); try checkMedia(idr) // Encoder rebuilt.
++                let rawAck = EryaProtocol.packet(15, payload: Data("ack".utf8))
++                let version = EryaProtocol.packet(15, payload: Data(#"{"fun":"ver"}"#.utf8))
++                let lag = EryaProtocol.packet(15, payload: Data(#"{"timestamp":"1000000"}"#.utf8))
++                try v.write(rawAck + version.prefix(7))
++                try v.write(Data(version.dropFirst(7)) + lag)
++                feedbackSent.signal()
++
++                var recovery: [Data] = []
++                var nextSize = false
++                for _ in 0..<128 {
++                    let (fn, body) = try nextPacket()
++                    if fn == 6 {
++                        try expect(body == firstSize, "periodic window dimensions")
++                        nextSize = true
++                        idleReport.signal()
++                    } else {
++                        try expect(fn == 0 && body.count > 4, "recovery media")
++                        let media = Data(body.dropFirst(4))
++                        if media == idr {
++                            try expect(recovery == [sps, pps], "parameter sets replayed before recovery IDR")
++                            try expect(nextSize, "window dimensions repeated after two seconds")
++                            recovered.signal()
++                            var end = try nextPacket()
++                            while end.0 == 6 { end = try nextPacket() }
++                            try expect(end.0 == 5 && end.1.isEmpty, "STOP after last complete access unit")
++                            do {
++                                _ = try v.readExactly(1, timeout: 2)
++                                throw Failure.failed("bytes after STOP")
++                            } catch TailingError.closed {}
++                            return
++                        }
++                        if media == sps || media == pps { recovery.append(media) }
++                    }
++                }
++                throw Failure.failed("missing recovery IDR")
++            } catch { failure.set(error) }
++        }
++        let params = try connection.startH264(local: "127.0.0.1", target: "127.0.0.1", videoPort: video.localPort,
++                                               controlPort: control.localPort, sourceWidth: 3008, sourceHeight: 1440)
++        try expect(params.width == 800 && params.height == 400 && params.frameRate == 30, "500RR H.264 session")
++        try expect(connection.sendH264(parameterSets: [sps, pps], picture: idr, isKeyFrame: true), "first IDR")
++        try expect(connection.sendH264(parameterSets: [], picture: p, isKeyFrame: false), "P-frame without ACK")
++        try expect(connection.sendH264(parameterSets: [sps, pps], picture: idr, isKeyFrame: true), "regular IDR")
++        try expect(connection.sendH264(parameterSets: [sps, pps], picture: idr, isKeyFrame: true,
++                                       resendParameterSets: true), "refresh unchanged configuration on encoder rebuild")
++        try expect(feedbackSent.wait(timeout: .now() + 5) == .success, "instrument timestamp sent")
++        let deadline = Date().addingTimeInterval(1)
++        var dropped = false
++        while Date() < deadline && !dropped {
++            dropped = try !connection.sendH264(parameterSets: [], picture: p, isKeyFrame: false)
++            if !dropped { Thread.sleep(forTimeInterval: 0.02) }
++        }
++        try expect(dropped, "lag feedback suppresses dependent pictures")
++        try expect(idleReport.wait(timeout: .now() + 5) == .success, "0x06 while producer idle and waiting for IDR")
++        try expect(connection.sendH264(parameterSets: [sps, pps], picture: idr, isKeyFrame: true), "IDR restores H.264 sending")
++        try expect(recovered.wait(timeout: .now() + 5) == .success, "recovery received")
++        connection.close()
++        do {
++            _ = try connection.sendH264(parameterSets: [], picture: p, isKeyFrame: false)
++            throw Failure.failed("closed session accepted H.264")
++        } catch TailingError.closed {}
++        try expect(received.wait(timeout: .now() + 5) == .success, "closed writer left no trailing packets")
++        if let error = failure.get() { throw error }
++    }
+     static func thinkerFlow() throws {
+         let connection = ThinkerRideConnection(profile: .kove450Rally, log: { _ in })
+         let failureBox = Box<Error?>(nil), started = DispatchSemaphore(value: 0)
+diff --git a/Tools/test_motorcycle.sh b/Tools/test_motorcycle.sh
+index e150a8a061db080cfbe3d77d56ce895d0fd4cf8a..68f5f1c1955129d8bbb62a8772ae9b7e9716e146 100755
+--- a/Tools/test_motorcycle.sh
++++ b/Tools/test_motorcycle.sh
+@@ -6,8 +6,8 @@ trap 'rm -rf "$work_dir"' EXIT
+ swiftc -swift-version 5 \
+   "$project_root/Sources/TDSCarKitCore/Localization.swift" \
+   "$project_root/App/TailingSocket.swift" "$project_root/App/TailingProtocol.swift" "$project_root/App/TailingDisplayProfile.swift" "$project_root/App/Zeeho62MediaSize.swift" "$project_root/Sources/TDSCarKitCore/Binary.swift" \
+-  "$project_root/App/EryaProtocol.swift" "$project_root/App/EryaConnection.swift" \
++  "$project_root/Sources/TDSCarKitCore/AnnexB.swift" "$project_root/App/EryaProtocol.swift" "$project_root/App/EryaConnection.swift" \
+   "$project_root/App/YunmoProtocol.swift" "$project_root/App/YunmoConnection.swift" \
+   "$project_root/App/ThinkerRideProtocol.swift" "$project_root/App/ThinkerRideConnection.swift" "$project_root/App/MotorcycleProfile.swift" \
+-  "$project_root/Tools/MotorcycleProtocolSmoke.swift" -o "$work_dir/motorcycle-test"
++  "$project_root/Tools/Erya500RRFixtures.swift" "$project_root/Tools/MotorcycleProtocolSmoke.swift" -o "$work_dir/motorcycle-test"
+ "$work_dir/motorcycle-test"
