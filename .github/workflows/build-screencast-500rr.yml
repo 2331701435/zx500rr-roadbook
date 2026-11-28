@@ -1,0 +1,86 @@
+name: Build 500RR screen broadcast verifier
+on:
+  push:
+    branches:
+      - 'verify/screencast-500rr-*'
+    paths:
+      - '.github/workflows/build-screencast-500rr.yml'
+      - 'screen-500rr/**'
+      - 'ipa-500rr/CarWithin-500RR.patch'
+  workflow_dispatch:
+permissions:
+  contents: read
+  statuses: write
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - name: Link build
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" -f state=pending -f context=500RR/ScreenCast -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --silent
+      - name: Check out verification app and protocol patch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check out upstream source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: xmz28/CarWithin
+          ref: cffbf58513558f5ad3976c7497a57d0f3eab1494
+          path: CarWithin
+          persist-credentials: false
+      - name: Confirm protocol source revision
+        working-directory: CarWithin
+        run: |
+          echo 'cb74c9cacf6cf4179690b0a3256937f03e8e09c732f9585b96c484922d61418f  ../ipa-500rr/CarWithin-500RR.patch' | shasum -a 256 -c -
+          git apply --index ../ipa-500rr/CarWithin-500RR.patch
+          test "$(git write-tree)" = bff1e9187f522f31531efb624b91b33d454c231f
+      - name: Compile app and upload extension for iPhone
+        working-directory: screen-500rr
+        run: |
+          xcodebuild -version
+          python3 generate_project.py --carwithin ../CarWithin
+          xcodebuild -project ScreenCast500RR.xcodeproj -scheme ScreenCast500RR \
+            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/Derived" CODE_SIGNING_ALLOWED=NO build
+      - name: Verify both device executables and pack the IPA
+        run: |
+          app="$RUNNER_TEMP/Derived/Build/Products/Release-iphoneos/ScreenCast500RR.app"
+          appex="$app/PlugIns/Broadcast.appex"
+          for bundle in "$app" "$appex"; do
+            exe="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$bundle/Info.plist")"
+            test "$(xcrun lipo -archs "$bundle/$exe")" = arm64
+            xcrun vtool -show-build "$bundle/$exe" | grep -Eq 'platform[[:space:]]+IOS([[:space:]]|$)'
+          done
+          mkdir -p "$RUNNER_TEMP/package/Payload" dist
+          ditto "$app" "$RUNNER_TEMP/package/Payload/ScreenCast500RR.app"
+          ipa="$GITHUB_WORKSPACE/dist/ScreenCast500RR-0.1.0-unsigned.ipa"
+          (cd "$RUNNER_TEMP/package" && /usr/bin/zip -qry "$ipa" Payload)
+          python3 screen-500rr/verify_ipa.py "$ipa"
+          (cd dist && shasum -a 256 *.ipa > SHA256SUMS.txt)
+      - name: Test bridge, video pipeline and protocol
+        run: |
+          bash screen-500rr/run_smoke.sh "$GITHUB_WORKSPACE/CarWithin"
+          bash CarWithin/Tools/test_motorcycle.sh
+      - name: Upload checked IPA
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ScreenCast500RR-iPhone
+          path: dist/
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 0
+      - name: Report result
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ job.status }}
+        run: |
+          state=failure
+          if [ "$RESULT" = success ]; then state=success; fi
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" -f state="$state" -f context=500RR/ScreenCast -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --silent
