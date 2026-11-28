@@ -185,8 +185,7 @@ final class BroadcastVideoPipeline {
             let p = try connection.startH264(local: local, target: target,
                                              videoPort: 11111, controlPort: 11113,
                                              sourceWidth: sourceWidth, sourceHeight: sourceHeight)
-            guard p.width == BroadcastCanvas.width, p.height == BroadcastCanvas.height,
-                  (1...60).contains(p.frameRate), (1...20_000).contains(p.bitRateKbps) else {
+            guard p.width == BroadcastCanvas.width, p.height == BroadcastCanvas.height else {
                 throw BroadcastVideoError("仪表返回不支持的参数：\(p.width)×\(p.height)，\(p.frameRate) fps，\(p.bitRateKbps) kbps")
             }
             fps = p.frameRate
@@ -204,7 +203,8 @@ final class BroadcastVideoPipeline {
         }
         encoder = try H264Encoder(width: BroadcastCanvas.width, height: BroadcastCanvas.height,
                                   fps: fps, bitrate: bitrate,
-                                  profileLevel: fps <= 30 ? kVTProfileLevel_H264_High_3_0 : kVTProfileLevel_H264_High_AutoLevel,
+                                  profileLevel: fps <= 30 && bitrate <= 12_500_000
+                                    ? kVTProfileLevel_H264_High_3_0 : kVTProfileLevel_H264_High_AutoLevel,
                                   keyframeIntervalSeconds: 2, output: output.store)
     }
 
@@ -276,9 +276,10 @@ final class BroadcastVideoPipeline {
         guard !ended, failure == nil else { lock.unlock(); return }
         var detail = error.localizedDescription
         if let initialWiFi {
-            if let current = try? Self.wifiAddress() {
+            do {
+                let current = try Self.wifiAddress()
                 detail += current == initialWiFi ? " · Wi-Fi en0 仍为 \(current)" : " · Wi-Fi en0 由 \(initialWiFi) 变为 \(current)"
-            } else { detail += " · Wi-Fi en0 已无 IPv4 地址（先前为 \(initialWiFi)）" }
+            } catch { detail += " · 复核 en0：\(error.localizedDescription)（先前为 \(initialWiFi)）" }
         }
         detail += " · " + counters.message
         failure = detail

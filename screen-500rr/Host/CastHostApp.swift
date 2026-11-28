@@ -26,7 +26,7 @@ private final class CastHostController: UIViewController {
     private let address = UITextField()
     private let networkFields = UIStackView()
     private let prepare = UIButton(type: .system)
-    private let picker = RPSystemBroadcastPickerView(frame: .zero)
+    private let picker = RPSystemBroadcastPickerView(frame: CGRect(x: 0, y: 0, width: 52, height: 52))
     private let hint = UILabel()
     private let logView = UILabel()
     private var bridge: CastHostBridge?
@@ -80,8 +80,9 @@ private final class CastHostController: UIViewController {
 
         let advice = label("系统广播会捕获切换 App 后的屏幕。离线模式只检查编码。仪表模式会将画面发送至所选地址。", .subheadline)
         stack.addArrangedSubview(advice)
-        prepare.setTitle("准备广播", for: .normal)
-        prepare.configuration = .borderedProminent()
+        var prepareStyle = UIButton.Configuration.borderedProminent()
+        prepareStyle.title = "准备广播"
+        prepare.configuration = prepareStyle
         prepare.addTarget(self, action: #selector(prepareTapped), for: .touchUpInside)
         stack.addArrangedSubview(prepare)
         configure(hint, style: .body)
@@ -112,9 +113,9 @@ private final class CastHostController: UIViewController {
             }, onReport: { [weak self] lines, ended in
                 self?.logView.text = lines.joined(separator: "\n")
                 UserDefaults.standard.set(lines, forKey: "CastRecentLines")
-                if ended {
-                    self?.hint.text = "广播已结束。\(lines.last ?? "")\n重连仪表时，请先在系统 Wi-Fi 设置核对连接，再点“准备广播”。"
-                    self?.setPickerEnabled(false)
+                if ended, let self, !self.prepared {
+                    self.hint.text = "广播已结束。\(lines.last ?? "")"
+                    self.setPickerEnabled(false)
                 }
             })
             settingsChanged()
