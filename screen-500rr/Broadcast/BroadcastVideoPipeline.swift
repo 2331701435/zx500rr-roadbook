@@ -125,6 +125,7 @@ final class BroadcastVideoPipeline {
     private var previousLuminance: [UInt8] = []
     private var counters = BroadcastVideoMetrics()
     private var lastReport: TimeInterval?
+    private var began: TimeInterval = 0
     private var healthTimer: DispatchSourceTimer?
     var metrics: BroadcastVideoMetrics { worker.sync { counters } }
     #if os(macOS)
@@ -177,6 +178,7 @@ final class BroadcastVideoPipeline {
     }
 
     private func start(sourceWidth: Int, sourceHeight: Int) throws {
+        began = ProcessInfo.processInfo.systemUptime
         var bitrate = 2_000_000
         if let connection, let target {
             let local = try Self.wifiAddress()
@@ -234,7 +236,8 @@ final class BroadcastVideoPipeline {
             if !sent { needsIDR = true; return }
         } else {
             // Exercise the same packet format offline. Discard each packet immediately.
-            let milliseconds = UInt32(truncatingIfNeeded: CMTimeConvertScale(pts, timescale: 1000, method: .roundTowardZero).value)
+            let elapsed = max(0, ProcessInfo.processInfo.systemUptime - began)
+            let milliseconds = UInt32(truncatingIfNeeded: UInt64(elapsed * 1000))
             if needsIDR {
                 for set in parts.parameterSets { _ = try EryaProtocol.h264(set, milliseconds: milliseconds) }
             }
