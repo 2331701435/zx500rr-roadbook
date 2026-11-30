@@ -40,6 +40,10 @@ public final class RideService extends Service implements LocationListener {
     private volatile long generation;
     private boolean navigation, phoneOnly, mapHints, street;
     static volatile boolean phoneMapPreview;
+    static volatile Speedometer speedometer;
+    static volatile boolean phoneSpeedPreview;
+    static volatile long previewId;
+    private static long nextPreviewId = SystemClock.elapsedRealtimeNanos();
     private PowerManager power;
     private PowerManager.WakeLock cpu;
     private WifiManager.WifiLock wifi;
@@ -114,11 +118,19 @@ public final class RideService extends Service implements LocationListener {
             else if (!active) stopSelf(id);
             return START_NOT_STICKY;
         }
-        if (active) {
-            if (ATTACH.equals(intent.getAction()) && street && phoneOnly) {
+        if (ATTACH.equals(intent.getAction())) {
+            if (!active) {
+                stopSelf(id);
+                return START_NOT_STICKY;
+            }
+            boolean attachSpeed = intent.getBooleanExtra("speedometer", false);
+            long targetPreview = intent.getLongExtra("previewId", 0L);
+            if (targetPreview != 0 && previewId == targetPreview && phoneOnly && (attachSpeed ? phoneSpeedPreview : street)) {
                 try {
+                    previewId=0;
                     phoneOnly=false;
                     phoneMapPreview=false;
+                    phoneSpeedPreview=false;
                     promote();
                     openWifi();
                     status="正在连接仪表";
@@ -128,24 +140,30 @@ public final class RideService extends Service implements LocationListener {
             }
             return START_NOT_STICKY;
         }
+        if (active) return START_NOT_STICKY;
         tileSession = TILE_START.equals(intent.getAction());
-        navigation = intent.getBooleanExtra("nav", false);
-        mapHints = intent.getBooleanExtra("mapHints", false);
+        boolean speedMode = !tileSession && intent.getBooleanExtra("speedometer", false);
+        speedometer = speedMode ? new Speedometer() : null;
+        navigation = speedMode || intent.getBooleanExtra("nav", false);
+        mapHints = !speedMode && intent.getBooleanExtra("mapHints", false);
         phoneOnly = intent.getBooleanExtra("phone", false);
-        street = intent.getBooleanExtra("streets",false);
-        mirrorMode = tileSession || intent.getBooleanExtra("mirror", false);
+        street = !speedMode && intent.getBooleanExtra("streets",false);
+        mirrorMode = tileSession || (!speedMode && intent.getBooleanExtra("mirror", false));
         rootCapture = tileSession || (mirrorMode && intent.getBooleanExtra("rootCapture", false));
         lastMirror = mirrorMode;
         lastTrial = mirrorMode && phoneOnly;
         if (mirrorMode) shareToSave = new LastShare(phoneOnly, tileSession);
         phoneMapPreview=street && phoneOnly;
+        phoneSpeedPreview=speedMode && phoneOnly;
+        previewId = phoneMapPreview || phoneSpeedPreview ? ++nextPreviewId : 0;
         fixes = frames = darkFixes = darkFrames = 0;
         lastFix = 0;
         darkSinceMs = power.isInteractive() ? -1 : SystemClock.elapsedRealtime();
         lastDarkStartMs = lastDarkEndMs = -1;
         long token = ++generation;
         try {
-            status = tileSession ? "正在查找已选择的 500RR 仪表" : phoneOnly ? "手机独立验证中" : "正在连接仪表";
+            status = tileSession ? "正在查找已选择的 500RR 仪表" : phoneSpeedPreview ? "手机 GPS 测速中"
+                    : phoneOnly ? "手机独立验证中" : "正在连接仪表";
             promote();
             if (tileSession) {
                 getSystemService(NotificationManager.class).cancel(TILE_RESULT);
@@ -178,17 +196,20 @@ public final class RideService extends Service implements LocationListener {
                 });
                 // A projection consent token is consumed once by this service.
                 intent.removeExtra("projectionGrant");
-                if (rootCapture && getSharedPreferences(MainActivity.class.getSimpleName(), MODE_PRIVATE)
-                        .getBoolean(ShareStopControl.PREFERENCE, false)) {
+                SharedPreferences preferences = getSharedPreferences(MainActivity.class.getSimpleName(), MODE_PRIVATE);
+                boolean showStop = rootCapture && preferences.getBoolean(ShareStopControl.PREFERENCE, false);
+                boolean landscape = preferences.getBoolean(ShareStopControl.LANDSCAPE_PREFERENCE, false);
+                if (showStop || landscape) {
                     floatingStop = new ShareStopControl(this);
                     try {
-                        floatingStop.show(() -> {
+                        floatingStop.show(showStop ? () -> {
                             if (generation == token && active) finishRide("已通过悬浮按钮停止共享", false);
-                        });
+                        } : null, landscape);
                     } catch (RuntimeException failure) {
                         floatingStop.close();
                         floatingStop = null;
-                        Toast.makeText(this, "悬浮按钮未显示，可从运行通知停止共享", Toast.LENGTH_LONG).show();
+                        String fallback = landscape ? "横屏请求失败，将按手机当前方向共享" : "悬浮按钮未显示";
+                        Toast.makeText(this, fallback + "，可从运行通知停止共享", Toast.LENGTH_LONG).show();
                     }
                 }
             }
@@ -196,7 +217,8 @@ public final class RideService extends Service implements LocationListener {
             cpu.setReferenceCounted(false);
             cpu.acquire();
             if (!phoneOnly) openWifi();
-            GuideFrame.publish(navigation ? GuideFrame.message("等待卫星定位", "请在开阔处等待") : GuideFrame.TEST);
+            if (!speedMode)
+                GuideFrame.publish(navigation ? GuideFrame.message("等待卫星定位", "请在开阔处等待") : GuideFrame.TEST);
             if (mapHints) MapHints.startGuidance();
             if (tileSession) {
                 resolveTilePeer(token);
@@ -273,7 +295,7 @@ public final class RideService extends Service implements LocationListener {
         try {
             if (navigation) {
                 final Route loaded;
-                if ((phoneOnly || street) && !routeFile(this).isFile()) loaded = null;
+                if (speedometer != null || ((phoneOnly || street) && !routeFile(this).isFile())) loaded = null;
                 else {
                     try (InputStream input = new FileInputStream(routeFile(this))) { loaded = Route.read(input); }
                 }
@@ -290,13 +312,15 @@ public final class RideService extends Service implements LocationListener {
                     try {
                         if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED)
                             throw new IllegalStateException("请允许精确位置，再从首页启动");
-                        if (!locations.isProviderEnabled(LocationManager.GPS_PROVIDER))
+                        if (locations == null || !locations.isProviderEnabled(LocationManager.GPS_PROVIDER))
                             throw new IllegalStateException("请先在系统设置打开定位");
                         route = loaded;
                         locations.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000, 0, this, Looper.getMainLooper());
-                        Location known=locations.getLastKnownLocation(LocationManager.GPS_PROVIDER);
-                        if(street && known!=null) onLocationChanged(known);
-                        main.post(checkFix);
+                        if (street || speedometer != null) {
+                            Location known=locations.getLastKnownLocation(LocationManager.GPS_PROVIDER);
+                            if (known!=null) onLocationChanged(known);
+                        }
+                        if (speedometer == null) main.post(checkFix);
                     } catch (Exception e) { finishRide(reason(e)); }
                 });
             }
@@ -365,6 +389,10 @@ public final class RideService extends Service implements LocationListener {
             .setContentText(mirrorMode ? (mirror == null ? "准备屏幕共享" : mirror.panelStatus()) :
                     phoneOnly ? "正在手机上验证熄屏定位" : "查看仪表连接状态或停止")
             .setContentIntent(open).setOnlyAlertOnce(true).setOngoing(true);
+        if (speedometer != null) {
+            builder.setContentTitle(phoneOnly ? "GPS 车速 · 手机预览" : "GPS 车速 · 500RR 仪表")
+                    .setContentText("正在使用手机 GPS，熄屏后继续测速");
+        }
         if (rootCapture) {
             builder.setContentTitle(phoneOnly ? "整屏共享测试 · 仅本机" : "整屏共享 · 500RR 仪表");
             if (tileSession && frames == 0) builder.setContentText(status);
@@ -381,6 +409,8 @@ public final class RideService extends Service implements LocationListener {
 
     @Override public void onLocationChanged(Location point) {
         if (!active || !navigation) return;
+        Speedometer speed = speedometer;
+        if (speed != null && !LocationManager.GPS_PROVIDER.equals(point.getProvider())) return;
         long now = SystemClock.elapsedRealtime();
         long age = now - point.getElapsedRealtimeNanos() / 1000000;
         if (age < 0 || age > 15000) return;
@@ -388,6 +418,10 @@ public final class RideService extends Service implements LocationListener {
         fixes++;
         if ((darkSinceMs >= 0 && lastFix >= darkSinceMs) ||
                 (lastDarkStartMs >= 0 && lastFix >= lastDarkStartMs && lastFix < lastDarkEndMs)) darkFixes++;
+        if (speed != null) {
+            speed.update(point);
+            return;
+        }
         RideMap map=RideMap.current;
         if(street && map!=null){map.update(point);return;}
         float heading = point.hasBearing() && point.hasSpeed() && point.getSpeed() >= 1.0f ? point.getBearing() : Float.NaN;
@@ -400,7 +434,11 @@ public final class RideService extends Service implements LocationListener {
                 point.hasAccuracy() ? point.getAccuracy() : Float.NaN));
     }
     @Override public void onProviderDisabled(String provider) {
-        if (active && navigation) GuideFrame.publish(GuideFrame.message("系统定位已关闭", "请在手机上打开定位"));
+        if (!active || !navigation) return;
+        Speedometer speed = speedometer;
+        if (speed != null) {
+            if (LocationManager.GPS_PROVIDER.equals(provider)) speed.unavailable();
+        } else GuideFrame.publish(GuideFrame.message("系统定位已关闭", "请在手机上打开定位"));
     }
     @Override public void onProviderEnabled(String provider) {}
     @Override public void onStatusChanged(String provider, int availability, Bundle extras) {}
@@ -439,6 +477,9 @@ public final class RideService extends Service implements LocationListener {
         }
         if (floatingStop != null) { floatingStop.close(); floatingStop = null; }
         phoneMapPreview=false;
+        phoneSpeedPreview=false;
+        previewId=0;
+        speedometer=null;
         main.removeCallbacks(checkFix);
         if (locations != null) { try { locations.removeUpdates(this); } catch (RuntimeException ignored) {} }
         tileSession=false;

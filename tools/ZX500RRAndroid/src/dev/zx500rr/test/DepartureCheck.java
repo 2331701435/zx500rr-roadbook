@@ -8,6 +8,9 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Typeface;
 import android.location.LocationManager;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.provider.Settings;
@@ -49,6 +52,8 @@ final class DepartureCheck {
                 : "已在系统 Wi-Fi 设置连上仪表时，直接使用当前网络";
         row(rows, dialog, "仪表 Wi-Fi", wifiStatus, !idle ? null : wifiOn ? "使用已连的仪表 Wi-Fi" : "打开 Wi-Fi 设置",
                 wifiOn ? chooseWifi : () -> settings(activity, Settings.ACTION_WIFI_SETTINGS));
+        row(rows, dialog, "手机上网", internetStatus(activity), "打开网络设置",
+                () -> settings(activity, Settings.ACTION_WIRELESS_SETTINGS));
 
         boolean modern = Build.VERSION.SDK_INT >= 33;
         String permission = modern ? Manifest.permission.NEARBY_WIFI_DEVICES : Manifest.permission.ACCESS_FINE_LOCATION;
@@ -86,6 +91,34 @@ final class DepartureCheck {
         row(rows, dialog, "下拉快捷开关", "高德开始导航后，下拉点「500RR 投屏」",
                 root && idle ? (Build.VERSION.SDK_INT >= 33 ? "添加开关" : "查看添加方法") : null, addTile);
         dialog.show();
+    }
+
+    static String internetStatus(Context context) {
+        ConnectivityManager manager = context.getSystemService(ConnectivityManager.class);
+        if (manager == null) return "系统未提供网络状态";
+        Network active = manager.getActiveNetwork();
+        NetworkCapabilities current = active == null ? null : manager.getNetworkCapabilities(active);
+        String status = "路书当前没有可用的默认网络";
+        if (current != null) {
+            String transport;
+            if (current.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) transport = "VPN";
+            else if (current.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) transport = "Wi-Fi";
+            else if (current.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) transport = "移动数据";
+            else transport = "其他网络";
+            status = "路书当前默认使用" + transport;
+            if (current.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) return status + "，系统已验证可上网";
+            status += "，系统尚未验证可上网";
+        }
+        for (Network network : manager.getAllNetworks()) {
+            if (network.equals(active)) continue;
+            NetworkCapabilities caps = manager.getNetworkCapabilities(network);
+            if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                    && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                    && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                return status + "。另有一条已验证的移动数据连接";
+            }
+        }
+        return status + "。请检查移动数据及高德的联网权限";
     }
 
     private static boolean locationOn(Context context) {

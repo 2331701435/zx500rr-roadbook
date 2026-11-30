@@ -35,6 +35,7 @@ final class DashSurface implements AutoCloseable {
     private String clock = "";
     private long shownSecond = -1;
     private GuideFrame drawnGuide;
+    private Speedometer drawnSpeedometer;
     private final StreetMapRenderer streetMap = new StreetMapRenderer();
     private StaticLayout noticeTitle, noticeDetail;
 
@@ -122,10 +123,15 @@ final class DashSurface implements AutoCloseable {
         }
         GuideFrame guide = GuideFrame.current();
         boolean navigation = guide != null && guide.navigation;
-        if (!uploaded || !navigation || guide != drawnGuide || secondChanged) {
+        Speedometer speed = RideService.speedometer;
+        if (!uploaded || speed != drawnSpeedometer || secondChanged
+                || (speed == null && (!navigation || guide != drawnGuide))) {
             canvas.drawColor(BG);
             RideMap map = RideMap.current;
-            if (map != null) {
+            if (speed != null) {
+                // The bitmap Canvas already uses the 800 x 400 instrument coordinate system.
+                speed.draw(canvas, 800, 400);
+            } else if (map != null) {
                 if (!map.draw(streetMap, canvas, null, true)) drawGuide(guide);
             } else if (!navigation) drawTest(elapsedMs, frame);
             else if (guide.textOnly) drawNotice(guide);
@@ -136,6 +142,7 @@ final class DashSurface implements AutoCloseable {
                 uploaded = true;
             }
             drawnGuide = guide;
+            drawnSpeedometer = speed;
         }
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
         require(GLES20.glGetError() == GLES20.GL_NO_ERROR, "绘制编码画面");
