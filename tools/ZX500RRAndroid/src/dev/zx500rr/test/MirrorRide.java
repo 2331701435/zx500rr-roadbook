@@ -14,7 +14,7 @@ import java.io.IOException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-/** One user-approved projection. All panel state changes are serialized on the main looper. */
+/** Owns the current capture or lock-screen placeholder for one instrument connection. */
 final class MirrorRide implements InstrumentSession.VideoSource, AutoCloseable {
     interface Listener {
         void panelChanged();
@@ -43,14 +43,12 @@ final class MirrorRide implements InstrumentSession.VideoSource, AutoCloseable {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService panelWorker = Executors.newSingleThreadExecutor();
     private final Listener listener;
-    private final MediaProjection projection;
-    private final RootScreenSource rootSource;
+    private final boolean rootCapture;
+    private volatile Segment current;
+    private long nextPauseId;
     private final boolean trial;
     private final PowerManager power;
     private final KeyguardManager keyguard;
-    private final MediaProjection.Callback callback = new MediaProjection.Callback() {
-        @Override public void onStop() { end("系统已结束屏幕共享"); }
-    };
     private final Runnable dim = this::darken;
     private final Runnable trialEnd = () -> end("无车试关已结束，已请求恢复面板");
     private volatile boolean closed;
@@ -64,38 +62,115 @@ final class MirrorRide implements InstrumentSession.VideoSource, AutoCloseable {
     MirrorRide(Context context, Intent grant, boolean rootCapture, boolean trial, Listener listener) throws IOException {
         this.context = context;
         this.trial = trial;
+        this.rootCapture = rootCapture;
         this.listener = listener;
         power = context.getSystemService(PowerManager.class);
         keyguard = context.getSystemService(KeyguardManager.class);
         if (!unlocked()) throw new IOException("请先解锁手机，再开始共享高德");
-        if (rootCapture) {
+        current = new Segment(grant);
+        if (rootCapture) detail = "等待系统录屏首帧；首次使用请允许 root";
+        main.post(checkSharing);
+    }
+
+    private final class Segment {
+        final long pauseId;
+        final RootScreenSource recorder;
+        final MediaProjection projection;
+        final MediaProjection.Callback callback;
+        volatile boolean lockObserved;
+        volatile boolean pictureSent;
+
+        Segment(long pauseId) {
+            this.pauseId = pauseId;
+            recorder = null;
             projection = null;
-            rootSource = new RootScreenSource(context);
-            detail = "等待系统录屏首帧；首次使用请允许 root";
-            main.post(checkSharing);
-            return;
+            callback = null;
         }
-        rootSource = null;
-        if (grant == null) throw new IOException("请重新选择要共享的画面");
-        MediaProjectionManager manager = context.getSystemService(MediaProjectionManager.class);
-        projection = manager.getMediaProjection(Activity.RESULT_OK, grant);
-        if (projection == null) throw new IOException("系统未允许屏幕共享");
-        try { projection.registerCallback(callback, main); }
-        catch (RuntimeException e) { projection.stop(); throw e; }
+        Segment(Intent grant) throws IOException {
+            pauseId = 0;
+            recorder = rootCapture ? new RootScreenSource(context, () -> observedLock(this)) : null;
+            if (rootCapture) {
+                projection = null;
+                callback = null;
+                return;
+            }
+            if (grant == null) throw new IOException("请重新选择要共享的画面");
+            MediaProjectionManager manager = context.getSystemService(MediaProjectionManager.class);
+            projection = manager.getMediaProjection(Activity.RESULT_OK, grant);
+            if (projection == null) throw new IOException("系统未允许屏幕共享");
+            callback = new MediaProjection.Callback() {
+                @Override public void onStop() {
+                    if (closed || current != Segment.this) return;
+                    if (lockObserved || !unlocked()) screenOff();
+                    else end("系统已结束屏幕共享");
+                }
+            };
+            try { projection.registerCallback(callback, main); }
+            catch (RuntimeException e) { projection.stop(); throw e; }
+        }
+        void close() {
+            if (recorder != null) recorder.close();
+            if (projection != null) {
+                try { projection.unregisterCallback(callback); }
+                finally { projection.stop(); }
+            }
+        }
     }
 
     private boolean unlocked() { return power.isInteractive() && !keyguard.isKeyguardLocked(); }
     private final Runnable checkSharing = new Runnable() {
         @Override public void run() {
             if (closed) return;
-            if (!unlocked()) { end("手机已锁定，已结束整屏共享"); return; }
-            if (!RideService.shareNoticeVisible(context)) { end("运行通知已关闭，整屏共享已停止"); return; }
-            main.postDelayed(this, 1500);
+            if (rootCapture && !RideService.shareNoticeVisible(context)) { end("运行通知已关闭，整屏共享已停止"); return; }
+            if (!unlocked()) screenOff();
+            if (!closed) main.postDelayed(this, 1500);
         }
     };
     boolean panelDark() { return panel == Panel.DARK; }
     Panel phase() { return panel; }
-    boolean mayToggle() { return hasPicture && !closed; }
+    boolean mayToggle() { return hasPicture && !closed && !pausedForLock(); }
+    boolean usesRootCapture() { return rootCapture; }
+    boolean pausedForLock() { return pauseId() != 0; }
+    long pauseId() { Segment source = current; return source == null ? 0 : source.pauseId; }
+
+    // A worker can see the lock before the main thread receives ACTION_SCREEN_OFF.
+    // Permanently fence this capture even if the phone is unlocked again before the callback.
+    private synchronized void observedLock(Segment source) {
+        if (closed || current != source || source.lockObserved) return;
+        source.lockObserved = true;
+        main.post(() -> { if (!closed && current == source) screenOff(); });
+    }
+
+    private synchronized void setSegment(Segment next) {
+        current = next;
+        notifyAll();
+    }
+
+    void screenOff() {
+        if (closed || pausedForLock()) return;
+        if (trial) { end("系统已锁屏，已结束无车验证并请求恢复面板"); return; }
+        Segment old = current;
+        old.lockObserved = true;
+        setSegment(new Segment(++nextPauseId));
+        hasPicture = false;
+        try { old.close(); }
+        finally { restore("手机已锁屏，地图已暂停。解锁后可继续共享"); }
+    }
+
+    boolean resumeAfterUnlock(Intent freshGrant) throws IOException {
+        if (closed || !pausedForLock()) return false;
+        if (!unlocked()) throw new IOException("请先解锁手机，再继续共享");
+        Segment next = new Segment(freshGrant);
+        if (!unlocked()) {
+            next.close();
+            throw new IOException("手机已再次锁定，请解锁后重试");
+        }
+        hasPicture = false;
+        detail = "正在恢复地图共享，等待首帧";
+        setSegment(next);
+        listener.panelChanged();
+        return true;
+    }
     String panelStatus() {
         if (panel == Panel.COUNTDOWN) {
             long seconds = Math.max(0, deadline - SystemClock.elapsedRealtime() + 999) / 1000;
@@ -104,7 +179,8 @@ final class MirrorRide implements InstrumentSession.VideoSource, AutoCloseable {
         return detail;
     }
     void firstPicture(boolean fromTile) {
-        if (hasPicture || closed) return;
+        Segment source = current;
+        if (hasPicture || closed || source == null || source.pauseId != 0 || !source.pictureSent) return;
         hasPicture = true;
         if (fromTile) {
             AutoPanel choice = AutoPanel.selected(context);
@@ -118,12 +194,39 @@ final class MirrorRide implements InstrumentSession.VideoSource, AutoCloseable {
         listener.panelChanged();
     }
     @Override public void stream(int width, int height, int fps, TestEncoder.Sink sink) throws Exception {
-        if (closed) return;
-        if (rootSource != null) {
-            if (!unlocked()) throw new IOException("手机已锁定，无法开始整屏共享");
-            TestEncoder.streamRoot(rootSource, width, height, fps, sink);
-        } else TestEncoder.streamProjection(projection, context.getResources().getDisplayMetrics().densityDpi,
-                width, height, fps, sink);
+        while (!closed && sink.running()) {
+            Segment source = current;
+            if (source == null) return;
+            TestEncoder.Sink gated = new TestEncoder.Sink() {
+                public boolean running() {
+                    return !closed && current == source && !source.lockObserved && sink.running();
+                }
+                public void send(byte[] bytes, boolean picture) throws Exception {
+                    if (!running()) return;
+                    if (source.pauseId == 0 && !unlocked()) { observedLock(source); return; }
+                    if (!running()) return;
+                    sink.send(bytes, picture);
+                    if (source.pauseId == 0 && picture && !source.pictureSent) {
+                        source.pictureSent = true;
+                        main.post(() -> { if (current == source) firstPicture(rootCapture && !trial); });
+                    }
+                }
+            };
+            try {
+                if (source.pauseId != 0) TestEncoder.streamPaused(width, height, fps, gated);
+                else if (!unlocked()) observedLock(source);
+                else if (source.recorder != null) TestEncoder.streamRoot(source.recorder, width, height, fps, gated);
+                else TestEncoder.streamProjection(source.projection, context.getResources().getDisplayMetrics().densityDpi,
+                            width, height, fps, gated);
+            } catch (Exception failure) {
+                if (!closed && source == current && source.pauseId == 0 && !unlocked()) observedLock(source);
+                if (!closed && source == current && !source.lockObserved) throw failure;
+            }
+            synchronized (this) {
+                while (!closed && sink.running() && source == current && source.lockObserved) wait(100);
+                if (current == source) return;
+            }
+        }
     }
     void togglePanel() {
         if (!mayToggle()) return;
@@ -134,7 +237,7 @@ final class MirrorRide implements InstrumentSession.VideoSource, AutoCloseable {
         beginCountdown(COUNTDOWN_MS);
     }
     private void beginCountdown(long delayMs) {
-        if (!unlocked()) { end("手机已锁定，请解锁后重新开始"); return; }
+        if (!unlocked()) { screenOff(); return; }
         PanelController request = new PanelController(context);
         controller = request;
         panel = Panel.AUTHORIZING;
@@ -145,7 +248,7 @@ final class MirrorRide implements InstrumentSession.VideoSource, AutoCloseable {
                 request.prepare();
                 main.post(() -> {
                     if (closed || controller != request) return;
-                    if (!unlocked()) { end("手机已锁定，已取消关面板"); return; }
+                    if (!unlocked()) { screenOff(); return; }
                     try {
                         // A foreground navigation activity may otherwise reach its normal idle timeout.
                         // This flag does not wake a sleeping device or change lock-screen settings.
@@ -163,7 +266,7 @@ final class MirrorRide implements InstrumentSession.VideoSource, AutoCloseable {
     private void darken() {
         PanelController request = controller;
         if (closed || request == null || panel != Panel.COUNTDOWN) return;
-        if (!unlocked()) { end("系统已锁屏，已取消关面板"); return; }
+        if (!unlocked()) { screenOff(); return; }
         if (!listener.canDarken()) { end("仪表连接已结束，已取消关面板"); return; }
         panel = Panel.SWITCHING;
         detail = "正在关闭手机面板";
@@ -174,7 +277,7 @@ final class MirrorRide implements InstrumentSession.VideoSource, AutoCloseable {
                 main.post(() -> {
                     if (closed || controller != request) return;
                     panel = Panel.DARK;
-                    detail = trial ? "面板已关，15 秒后自动结束并恢复" : "面板已关，按实体电源键可结束并恢复";
+                    detail = trial ? "面板已关，15 秒后自动结束并恢复" : "手机面板已关，仪表继续共享；按电源键会暂停地图";
                     listener.panelChanged();
                     main.post(checkPanel);
                     if (trial) main.postDelayed(trialEnd, TRIAL_MS);
@@ -185,7 +288,8 @@ final class MirrorRide implements InstrumentSession.VideoSource, AutoCloseable {
     private final Runnable checkPanel = new Runnable() {
         @Override public void run() {
             if (closed || panel != Panel.DARK) return;
-            if (!unlocked() || controller == null || !controller.isAlive()) {
+            if (!unlocked()) { screenOff(); return; }
+            if (controller == null || !controller.isAlive()) {
                 end("面板控制或解锁状态已结束，已请求恢复面板");
                 return;
             }
@@ -215,14 +319,12 @@ final class MirrorRide implements InstrumentSession.VideoSource, AutoCloseable {
     @Override public void close() {
         if (closed) return;
         closed = true;
+        Segment old = current;
+        setSegment(null);
         main.removeCallbacks(checkSharing);
         restore("");
         try {
-            if (rootSource != null) rootSource.close();
-            if (projection != null) {
-                try { projection.unregisterCallback(callback); }
-                finally { projection.stop(); }
-            }
+            if (old != null) old.close();
         } finally { panelWorker.shutdownNow(); }
     }
 }

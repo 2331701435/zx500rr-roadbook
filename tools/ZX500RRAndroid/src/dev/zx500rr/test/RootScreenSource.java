@@ -17,20 +17,31 @@ final class RootScreenSource implements InstrumentSession.VideoSource, AutoClose
     private final String apk;
     private final PowerManager power;
     private final KeyguardManager keyguard;
+    private final Runnable onLocked;
     private boolean used;
     private volatile boolean closed;
+    private volatile boolean sawLock;
     private volatile long armedAt;
     private volatile boolean receivedData;
     private volatile String failure;
 
     RootScreenSource(Context context) {
+        this(context, () -> {});
+    }
+
+    RootScreenSource(Context context, Runnable onLocked) {
         apk = context.getApplicationInfo().sourceDir;
         power = context.getSystemService(PowerManager.class);
         keyguard = context.getSystemService(KeyguardManager.class);
+        this.onLocked = onLocked;
     }
 
     private boolean unlocked() {
-        return power.isInteractive() && !keyguard.isKeyguardLocked();
+        if (sawLock) return false;
+        if (power.isInteractive() && !keyguard.isKeyguardLocked()) return true;
+        sawLock = true;
+        onLocked.run();
+        return false;
     }
 
     @Override public void stream(int width, int height, int fps, TestEncoder.Sink sink) throws Exception {
@@ -64,7 +75,7 @@ final class RootScreenSource implements InstrumentSession.VideoSource, AutoClose
             armedAt = SystemClock.elapsedRealtime();
             byte[] chunk = new byte[ScreenrecordGuard.CHUNK];
             AvcPackets.Output output = (data, picture) -> {
-                if (!closed && sink.running()) sink.send(data, picture);
+                if (!closed && sink.running() && unlocked()) sink.send(data, picture);
             };
             AnnexBStream parser = new AnnexBStream(output);
             while (!closed && sink.running()) {

@@ -1,0 +1,88 @@
+{
+  "environment": "Isolated Android 15 API 35 phone emulator, non-root app process, normal installed APK. A separate resizable Activity qa.rr.maptest draws moving markers. Using the real app and Android single-app MediaProjection user interface, the ordinary wlan0 route reaches a simulated instrument on the host. No physical phone, AMap route or vehicle instrument was used.",
+  "sha256": {
+    "0.7.4": "bc22ea6a70f1607c4880ede59f3d4bd916314d9256bdeb10e1634651408abae9",
+    "0.7.5": "e12c9942b59905659664b066eca6ee0a0b5a53bc04a9eb54342f68f208a9e033"
+  },
+  "instrument": "Control TCP 11113 and H.264 TCP 11111, OK handshake, EY time message, 800x400 video decoded with PyAV. Samples inspect rendered colors and compare pixel digests across dynamic frames. Both TCP listen sockets remain open for detection of any second connection during the capture.",
+  "baseline_0.7.4": {
+    "input": "Android KEYCODE_SLEEP while sharing a single app; fresh frames already decoding.",
+    "frames_before_close": 79,
+    "after_sleep_socket_delay_s": 0.79,
+    "termination": "EOFError",
+    "foreground_service_remained": false,
+    "wlan_gateway_before_and_after": true,
+    "display_rotation_before_and_after": [
+      "ROTATION_0",
+      "ROTATION_0"
+    ],
+    "last_share_status": "手机解锁或亮屏状态已改变"
+  },
+  "lock_resume_0.7.5": {
+    "steps": [
+      "Opened the app and selected the connected Wi-Fi, then started non-root sharing from the original-map button. Chose QA Map Marker in the stock single-app consent UI.",
+      "Entered genuine Android sleep with KEYCODE_SLEEP. Received video containing 投屏已暂停 / 解锁手机后，点「继续共享」; test app markers disappeared and the system reported no screen capture.",
+      "Sent KEYCODE_WAKEUP and dismissed the emulator keyguard. At least 13 consecutive sampled frames (one every six) contained no test app markers. Visually rechecked placeholder while awake before consenting.",
+      "Tapped 继续共享 on the actual Android notification and chose QA Map Marker again in the system sharing picker. Received new changing marker images after fresh projection was granted. Receiver sent a stop request using its original control socket."
+    ],
+    "state_by_stage": {
+      "before": {
+        "wlan_up": true,
+        "wlan_gateway": true,
+        "wifi_associated": true,
+        "power": "mWakefulness=Awake",
+        "service_foreground": true,
+        "projection": true
+      },
+      "locked": {
+        "wlan_up": true,
+        "wlan_gateway": true,
+        "wifi_associated": true,
+        "power": "mWakefulness=Asleep",
+        "service_foreground": true,
+        "projection": false
+      },
+      "unlocked_before_consent": {
+        "wlan_up": true,
+        "wlan_gateway": true,
+        "wifi_associated": true,
+        "power": "mWakefulness=Awake",
+        "service_foreground": true,
+        "projection": false
+      },
+      "resumed": {
+        "wlan_up": true,
+        "wlan_gateway": true,
+        "wifi_associated": true,
+        "power": "mWakefulness=Awake",
+        "service_foreground": true,
+        "projection": true
+      }
+    },
+    "representative_frame_indices": {
+      "map_before": 24,
+      "locked": 42,
+      "unlocked_before_consent": 126,
+      "map_resumed": 516
+    },
+    "decoded_frames": 518,
+    "seconds": 21.3,
+    "window_reports_0x06": 11,
+    "second_tcp_connection_detected": false
+  },
+  "nonlock_revoke_0.7.5": {
+    "steps": "Started the same single-app projection. While phone was awake and unlocked, tapped Android SystemUI Cast quick setting for the active projection.",
+    "capture_mode_after_stop": {
+      "wlan_up": true,
+      "wlan_gateway": true,
+      "wifi_associated": true,
+      "power": "mWakefulness=Awake",
+      "service_foreground": false,
+      "projection": false
+    },
+    "media_socket_eof": true,
+    "decoded_frames": 71,
+    "another_tcp_connection_detected": false
+  },
+  "scope": "One Android build and synthetic changing source, no secure credential configured on this emulator. System sleep and keyguard dismissal are confirmed, biometric/PIN and ColorOS differences are untested. Real OEM Wi-Fi associations, navigation continuity, and physical display refresh must be verified at the vehicle. GPS-only output and root whole-screen recording are distinct modes."
+}

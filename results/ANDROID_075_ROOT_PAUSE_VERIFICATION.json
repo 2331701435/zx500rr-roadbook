@@ -1,0 +1,50 @@
+{
+  "environment": "Isolated Android 15 / API 35 x86_64 userdebug emulator, no user phone or motorcycle. Device sleep used KEYCODE_SLEEP. Wake and an ordinary swipe used the existing emulator keyguard configuration.",
+  "capture_scope": "The Android userdebug shell invoked the installed APK's MirrorRide, RootScreenSource, ScreenrecordGuard, TestEncoder, RootFrameBridge and InstrumentSession. The shell's existing test-image root access started the real /system/bin/screenrecord. This exercises production capture, encoding and both instrument TCP streams. A test listener replaced the app UI, and the explicit resume action called MirrorRide.resumeAfterUnlock(null). The test did not exercise an ordinary app UID asking a commercial su manager for permission, AMap, the full Quick Settings interaction, or a real 500RR.",
+  "receiver": "One control TCP connection on 11113 and one media TCP connection on 11111 per run. The simulator returned OK and decoded the incoming Annex B H.264 with PyAV. The fixture drew an animated map marker and known colors; every decoded frame was classified from its pixels. A decoded pause image was also inspected visually.",
+  "baseline": {
+    "version": "0.7.4",
+    "apk_sha256": "bc22ea6a70f1607c4880ede59f3d4bd916314d9256bdeb10e1634651408abae9",
+    "decoded_frames": 13,
+    "result": "Physical sleep ended root capture with 手机已锁定，已结束 Root 共享. The simulated instrument saw EOF."
+  },
+  "lock_pause": {
+    "version": "0.7.5",
+    "apk_sha256": "e12c9942b59905659664b066eca6ee0a0b5a53bc04a9eb54342f68f208a9e033",
+    "dimensions_px": [
+      800,
+      400
+    ],
+    "negotiated_fps": 30,
+    "tcp_connection_pairs": 1,
+    "decoded_frames": 125,
+    "map_fixture_frames": 9,
+    "pause_frames": 116,
+    "unclassified_frames": 0,
+    "decoded_sequence": [
+      "map fixture",
+      "投屏已暂停 / 解锁手机后，点「继续共享」",
+      "map fixture"
+    ],
+    "unexpected_frames_between_first_placeholder_and_explicit_resume": 0,
+    "seconds_from_sleep_command_to_first_decoded_placeholder": 0.281,
+    "seconds_from_explicit_resume_to_first_decoded_map": 0.365,
+    "screenrecord_pid_observed": {
+      "before_lock": 3788,
+      "while_paused": null,
+      "awake_and_unlocked_before_explicit_resume": null,
+      "after_explicit_resume": 4264,
+      "after_instrument_stop": null
+    },
+    "end_reason": "The simulated instrument sent EY mirrorControl type 0 after the resumed map. Both sockets closed."
+  },
+  "isolated_state_tests": {
+    "runtime": "Android 15 Robolectric. Real MirrorRide state machine with controlled encoder outputs instead of real screen capture.",
+    "passed": 2,
+    "checks": [
+      "A capture sink that observes non-interactive power before the screen-off broadcast drops the frame. A rapid unlock does not re-enable that old sink.",
+      "No panel countdown on placeholder. A locked resume is rejected. Only an explicit unlocked resume creates a new capture. Obsolete capture and placeholder sinks cannot subsequently send to the connection.",
+      "Phone-only panel trials still end on real screen lock."
+    ]
+  }
+}

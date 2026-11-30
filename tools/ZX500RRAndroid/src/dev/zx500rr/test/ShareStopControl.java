@@ -45,7 +45,7 @@ final class ShareStopControl implements AutoCloseable {
         return labels;
     }
 
-    private static SharedPreferences settings(Context context) {
+    static SharedPreferences settings(Context context) {
         return context.getSharedPreferences(MainActivity.class.getSimpleName(), Context.MODE_PRIVATE);
     }
 
@@ -71,10 +71,17 @@ final class ShareStopControl implements AutoCloseable {
     private boolean watching;
 
     ShareStopControl(Context context) {
+        this(context, null);
+    }
+
+    ShareStopControl(Context context, Runnable onPermissionLost) {
         this.context = context;
         ops = context.getSystemService(AppOpsManager.class);
         watcher = (op, pkg) -> main.post(() -> {
-            if (overlay != null && !Settings.canDrawOverlays(context)) close();
+            if (overlay != null && !Settings.canDrawOverlays(context)) {
+                close();
+                if (onPermissionLost != null) onPermissionLost.run();
+            }
         });
     }
 

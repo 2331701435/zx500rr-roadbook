@@ -3,9 +3,11 @@ package dev.zx500rr.test;
 import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.os.Build;
 import android.os.Handler;
 import android.os.SystemClock;
+import android.provider.Settings;
 import android.service.quicksettings.Tile;
 import android.service.quicksettings.TileService;
 import android.widget.Toast;
@@ -44,13 +46,22 @@ public final class InstrumentTileService extends TileService {
         boolean ours = RideService.tileSession;
         boolean other = !ours && RideService.active;
         String hint = ours ? (RideService.frames > 0 ? "投屏中 · 点按停止" : "连接中 · 点按取消")
-                : other ? "其他仪表会话运行中" : MirrorRide.AutoPanel.selected(this).label;
+                : other ? "其他仪表会话运行中" : idleHint();
         String label = getString(R.string.instrument_tile_label);
         tile.setLabel(label);
         tile.setContentDescription(label + "，" + hint);
         if (Build.VERSION.SDK_INT >= 29) tile.setSubtitle(hint);
         tile.setState(ours ? Tile.STATE_ACTIVE : other ? Tile.STATE_UNAVAILABLE : Tile.STATE_INACTIVE);
         tile.updateTile();
+    }
+
+    private String idleHint() {
+        SharedPreferences preferences = ShareStopControl.settings(this);
+        String key = ShareStopControl.LANDSCAPE_PREFERENCE;
+        if (!preferences.contains(key)) return "点按选择投屏方向";
+        boolean fixed = preferences.getBoolean(key, false);
+        if (fixed && !Settings.canDrawOverlays(this)) return "固定横屏需悬浮窗权限";
+        return (fixed ? "固定横屏" : "跟随手机") + " · " + MirrorRide.AutoPanel.selected(this).label;
     }
 
     @Override public void onClick() {

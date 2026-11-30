@@ -23,6 +23,8 @@ public final class RideService extends Service implements LocationListener {
     static final String STOP = "dev.zx500rr.test.STOP";
     static final String ATTACH = "dev.zx500rr.test.ATTACH";
     static final String PANEL = "dev.zx500rr.test.PANEL";
+    static final String RESUME_MIRROR = "dev.zx500rr.test.RESUME_MIRROR";
+    static volatile long mirrorId;
     static final String TILE_START = "dev.zx500rr.test.TILE_START";
     static final String TILE_STOP = "dev.zx500rr.test.TILE_STOP";
     static final String CHANNEL = "ride";
@@ -59,13 +61,12 @@ public final class RideService extends Service implements LocationListener {
     private final BroadcastReceiver screen = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent i) {
             long now = SystemClock.elapsedRealtime();
-            if (rootCapture && Intent.ACTION_USER_BACKGROUND.equals(i.getAction())) {
+            if (mirror != null && Intent.ACTION_USER_BACKGROUND.equals(i.getAction())) {
                 finishRide("已切换系统用户，整屏共享已停止");
                 return;
             }
             if (mirror != null && Intent.ACTION_SCREEN_OFF.equals(i.getAction())) {
-                finishRide("系统已息屏，已结束共享并请求恢复面板");
-                return;
+                mirror.screenOff();
             }
             if (Intent.ACTION_SCREEN_OFF.equals(i.getAction()) && darkSinceMs < 0) darkSinceMs = now;
             if (Intent.ACTION_SCREEN_ON.equals(i.getAction()) && darkSinceMs >= 0) {
@@ -116,6 +117,19 @@ public final class RideService extends Service implements LocationListener {
         if (PANEL.equals(intent.getAction())) {
             if (active && mirror != null) mirror.togglePanel();
             else if (!active) stopSelf(id);
+            return START_NOT_STICKY;
+        }
+        if (RESUME_MIRROR.equals(intent.getAction())) {
+            if (matchesPause(intent)) {
+                Intent grant=intent.getParcelableExtra("projectionGrant");
+                intent.removeExtra("projectionGrant");
+                try {
+                    if (!mirror.resumeAfterUnlock(grant))
+                        Toast.makeText(this,"请先解锁手机，再点继续共享",Toast.LENGTH_SHORT).show();
+                } catch (Exception e) {
+                    Toast.makeText(this,"继续共享失败 · "+reason(e),Toast.LENGTH_LONG).show();
+                }
+            } else if (!active) stopSelf(id);
             return START_NOT_STICKY;
         }
         if (ATTACH.equals(intent.getAction())) {
@@ -175,6 +189,7 @@ public final class RideService extends Service implements LocationListener {
             active = true;
             InstrumentTileService.refresh(this);
             if (mirrorMode) {
+                mirrorId=SystemClock.elapsedRealtimeNanos();
                 Intent grant = intent.getParcelableExtra("projectionGrant");
                 mirror = new MirrorRide(this, grant, rootCapture, phoneOnly, new MirrorRide.Listener() {
                     public void panelChanged() {
@@ -186,11 +201,11 @@ public final class RideService extends Service implements LocationListener {
                     }
                     public boolean canDarken() {
                         InstrumentSession current = session;
-                        return generation == token && active && (!tileSession ||
+                        return generation == token && active && (phoneOnly ||
                                 (current != null && current.isNegotiatedAndOpen()));
                     }
                     public void panelFailed(String reason) {
-                        if (generation == token && tileSession)
+                        if (generation == token && active)
                             Toast.makeText(RideService.this,reason,Toast.LENGTH_LONG).show();
                     }
                 });
@@ -200,7 +215,10 @@ public final class RideService extends Service implements LocationListener {
                 boolean showStop = rootCapture && preferences.getBoolean(ShareStopControl.PREFERENCE, false);
                 boolean landscape = preferences.getBoolean(ShareStopControl.LANDSCAPE_PREFERENCE, false);
                 if (showStop || landscape) {
-                    floatingStop = new ShareStopControl(this);
+                    floatingStop = new ShareStopControl(this, () -> {
+                        if (landscape && generation == token && active)
+                            finishRide("固定横屏所需的悬浮窗权限已关闭，投屏已结束");
+                    });
                     try {
                         floatingStop.show(showStop ? () -> {
                             if (generation == token && active) finishRide("已通过悬浮按钮停止共享", false);
@@ -208,8 +226,8 @@ public final class RideService extends Service implements LocationListener {
                     } catch (RuntimeException failure) {
                         floatingStop.close();
                         floatingStop = null;
-                        String fallback = landscape ? "横屏请求失败，将按手机当前方向共享" : "悬浮按钮未显示";
-                        Toast.makeText(this, fallback + "，可从运行通知停止共享", Toast.LENGTH_LONG).show();
+                        if (landscape) throw new IOException("无法固定横屏，请允许路书显示在其他应用上层，或选择跟随手机");
+                        Toast.makeText(this,"悬浮按钮未显示，可从运行通知停止共享",Toast.LENGTH_LONG).show();
                     }
                 }
             }
@@ -266,7 +284,7 @@ public final class RideService extends Service implements LocationListener {
         if (current.panelDark()) darkFrames++;
         if (count == 1) main.post(() -> {
             if (generation != token) return;
-            current.firstPicture(tileSession);
+            current.firstPicture(rootCapture && !phoneOnly);
             InstrumentTileService.refresh(this);
         });
     }
@@ -379,6 +397,21 @@ public final class RideService extends Service implements LocationListener {
         }
     }
 
+    static boolean matchesPause(Intent request) {
+        MirrorRide current=mirror;
+        long pause=request.getLongExtra("pauseId",0);
+        return active && current!=null && pause!=0 && current.pauseId()==pause &&
+                mirrorId!=0 && mirrorId==request.getLongExtra("mirrorId",0);
+    }
+
+    static Intent resumeIntent(Context context, Class<?> target, MirrorRide current) {
+        long pause=current.pauseId();
+        long sessionId=mirrorId;
+        return new Intent(context,target).setAction(RESUME_MIRROR)
+                .setData(Uri.parse("zx500rr://resume/"+sessionId+"/"+pause))
+                .putExtra("mirrorId",sessionId).putExtra("pauseId",pause);
+    }
+
     private Notification notice() {
         int immutable = PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT;
         PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class), immutable);
@@ -399,7 +432,18 @@ public final class RideService extends Service implements LocationListener {
             if (Build.VERSION.SDK_INT >= 31)
                 builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
         }
-        if (mirrorMode && mirror != null && mirror.mayToggle()) {
+        if (mirrorMode && mirror != null && mirror.pausedForLock()) {
+            builder.setContentText(mirror.panelStatus());
+            PendingIntent resume;
+            if (mirror.usesRootCapture()) {
+                resume=PendingIntent.getService(this,3,resumeIntent(this,RideService.class,mirror),immutable);
+            } else {
+                Intent choose=resumeIntent(this,MainActivity.class,mirror)
+                        .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                resume=PendingIntent.getActivity(this,3,choose,immutable);
+            }
+            builder.addAction(new Notification.Action.Builder(null,"继续共享",resume).build());
+        } else if (mirrorMode && mirror != null && mirror.mayToggle()) {
             PendingIntent panel = PendingIntent.getService(this, 2, new Intent(this, RideService.class).setAction(PANEL), immutable);
             String label = mirror.phase() == MirrorRide.Panel.LIT ? "8 秒后关面板" : "取消关屏 / 亮屏";
             builder.addAction(new Notification.Action.Builder(null, label, panel).build());
@@ -468,6 +512,7 @@ public final class RideService extends Service implements LocationListener {
     }
     private void release(String message) {
         active = false;
+        mirrorId = 0;
         InstrumentSession s;
         RideMap map;
         synchronized (this) { generation++; s = session; session = null; map=RideMap.current; RideMap.current=null; }

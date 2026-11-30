@@ -144,6 +144,22 @@ final class DashSurface implements AutoCloseable {
             drawnGuide = guide;
             drawnSpeedometer = speed;
         }
+        present(presentationNanos);
+    }
+
+    // Each pause starts a fresh encoder and texture. The card has no screen or navigation input.
+    void renderPaused(long presentationNanos) {
+        if (!uploaded) {
+            canvas.drawColor(BG);
+            text("投屏已暂停", 46, 192, 66, INK, true, 710);
+            text("解锁手机后，点「继续共享」", 48, 270, 31, SUBTLE, false, 704);
+            GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0);
+            uploaded = true;
+        }
+        present(presentationNanos);
+    }
+
+    private void present(long presentationNanos) {
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
         require(GLES20.glGetError() == GLES20.GL_NO_ERROR, "绘制编码画面");
         require(EGLExt.eglPresentationTimeANDROID(display, window, presentationNanos)

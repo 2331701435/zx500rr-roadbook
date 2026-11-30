@@ -39,12 +39,20 @@ final class TestEncoder implements AutoCloseable {
     private long lastPictureNs;
 
     static void stream(int width, int height, int fps, Sink sink) throws Exception {
+        streamDashboard(width,height,fps,sink,false);
+    }
+
+    static void streamPaused(int width, int height, int fps, Sink sink) throws Exception {
+        streamDashboard(width,height,fps,sink,true);
+    }
+
+    private static void streamDashboard(int width, int height, int fps, Sink sink, boolean paused) throws Exception {
         if (width < 16 || height < 16 || width > 2560 || height > 2560
                 || (width & 1) != 0 || (height & 1) != 0 || fps < 1 || fps > 60)
             throw new IOException("仪表编码参数无效");
         if (!sink.running()) return;
         try (TestEncoder encoder = open(width, height, fps, false)) {
-            encoder.run(fps, sink);
+            encoder.run(fps, sink, paused);
         }
     }
 
@@ -127,7 +135,7 @@ final class TestEncoder implements AutoCloseable {
         throw new IOException("没有可用的 H.264 表面编码器（" + width + "×" + height + "）", lastFailure);
     }
 
-    private void run(int fps, Sink sink) throws Exception {
+    private void run(int fps, Sink sink, boolean paused) throws Exception {
         AvcPackets packets = new AvcPackets((data, picture) -> {
             if (sink.running()) sink.send(data, picture);
             if (picture) lastPictureNs = SystemClock.elapsedRealtimeNanos();
@@ -144,7 +152,8 @@ final class TestEncoder implements AutoCloseable {
             }
             if (now - lastPictureNs > 12_000_000_000L)
                 throw new IOException("编码器超过 12 秒没有输出画面");
-            surface.render((now - start) / 1_000_000L, frame++, now);
+            if (paused) surface.renderPaused(now);
+            else surface.render((now - start) / 1_000_000L, frame++, now);
             next += period;
             if (next <= now) next = now + period;
         }

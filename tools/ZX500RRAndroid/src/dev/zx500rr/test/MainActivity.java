@@ -29,7 +29,7 @@ public final class MainActivity extends Activity {
     private TextView routeInfo, linkInfo, activityInfo, totals;
     private Button pick, scan, useJoined, navigate, pattern, rehearsal, hints, peek, stop;
     private TextView hintResult;
-    private Button mirrorStart, mirrorTrial, mirrorPanel, addTile, corner, autoPanel, expandTools;
+    private Button mirrorStart, mirrorTrial, mirrorPanel, mirrorResume, addTile, corner, autoPanel, expandTools;
     private TextView mirrorInfo, shareHelp, tripInfo;
     private Switch rootSharing, floatingStop, shareLandscape;
     private Button speedSend, speedPreview;
@@ -143,15 +143,19 @@ public final class MainActivity extends Activity {
         mirrorBox.addView(rootSharing,new LinearLayout.LayoutParams(-1,-2));
         shareHelp=text(mirrorBox,"",15,MUTED,false);
         shareLandscape=new Switch(this);
-        shareLandscape.setText("投屏时让手机横屏");
+        shareLandscape.setText("投屏期间固定横屏");
         mirrorBox.addView(shareLandscape,new LinearLayout.LayoutParams(-1,-2));
-        text(mirrorBox,"高德随手机横向排版时，仪表会显示完整界面。停止共享后恢复原方向。",15,MUTED,false);
+        text(mirrorBox,"固定横屏需要悬浮窗权限。停止共享后恢复手机原方向。",15,MUTED,false);
         shareLandscape.setOnClickListener(v->chooseOverlayOption(shareLandscape,ShareStopControl.LANDSCAPE_PREFERENCE,LANDSCAPE_OVERLAY));
         mirrorStart=button(mirrorBox,"发送高德原画面",true,()->requestMirror(false));
         mirrorTrial=button(mirrorBox,"无车试关面板 · 15 秒自动恢复",false,()->requestMirror(true));
         addTile=button(mirrorBox,"添加「500RR 投屏」快捷开关",false,this::addQuickTile);
         autoPanel=button(mirrorBox,"",false,this::chooseAutoPanel);
         mirrorInfo=text(mirrorBox,"待首帧就绪，可在本页或通知里关面板。",15,MUTED,false);
+        mirrorResume=button(mirrorBox,"继续共享",true,()->{
+            MirrorRide current=RideService.mirror;
+            if (current!=null) requestResume(RideService.resumeIntent(this,RideService.class,current));
+        });
         mirrorPanel=button(mirrorBox,"8 秒后仅关面板",false,()->startService(new Intent(this,RideService.class).setAction(RideService.PANEL)));
         floatingStop=new Switch(this);
         floatingStop.setText("共享时显示悬浮「结束」按钮");
@@ -285,7 +289,7 @@ public final class MainActivity extends Activity {
         MirrorRide.AutoPanel[] choices=MirrorRide.AutoPanel.values();
         String[] labels=new String[choices.length];
         for (int i=0;i<choices.length;i++) labels[i]=choices[i].label;
-        new android.app.AlertDialog.Builder(this).setTitle("快捷投屏发出首帧后")
+        new android.app.AlertDialog.Builder(this).setTitle("整屏投到仪表、发出首帧后")
                 .setSingleChoiceItems(labels,MirrorRide.AutoPanel.selected(this).ordinal(),(dialog,index)->{
                     choices[index].save(this);
                     updateShareLabels();
@@ -324,7 +328,8 @@ public final class MainActivity extends Activity {
             getPreferences(0).edit().putBoolean(preference,option.isChecked()).apply();
             return;
         }
-        option.setChecked(false);
+        if (request==LANDSCAPE_OVERLAY) getPreferences(0).edit().putBoolean(preference,true).apply();
+        else option.setChecked(false);
         try {
             startActivityForResult(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                     Uri.parse("package:"+getPackageName())),request);
@@ -361,7 +366,7 @@ public final class MainActivity extends Activity {
     private void updateShareLabels() {
         boolean root=rootSharing.isChecked();
         mirrorStart.setText(root ? "一键共享到仪表" : "发送高德原画面");
-        autoPanel.setText("快捷投屏 · "+MirrorRide.AutoPanel.selected(this).label);
+        autoPanel.setText("整屏投到仪表 · "+MirrorRide.AutoPanel.selected(this).label);
         shareHelp.setText(root
                 ? "共享整个手机画面，包括通知。在高德开始导航后，下拉点「500RR 投屏」。"
                 : "用系统选择器共享画面。可选单应用时，选择最近任务中正在导航的那张高德地图。");
@@ -388,10 +393,11 @@ public final class MainActivity extends Activity {
         autoPanel.setEnabled(idle && rootSharing.isChecked());
         addTile.setEnabled(idle && rootSharing.isChecked());
         MirrorRide mirror=RideService.mirror;
+        mirrorResume.setVisibility(mirror!=null && mirror.pausedForLock() ? View.VISIBLE : View.GONE);
         mirrorPanel.setEnabled(mirror != null && mirror.mayToggle());
         mirrorPanel.setText(mirror == null || mirror.phase() == MirrorRide.Panel.LIT ? "8 秒后仅关面板" : "取消关屏 / 恢复面板");
         mirrorInfo.setText(mirror != null ? mirror.panelStatus() : RideService.lastMirror ? RideService.status :
-                "请展开运行通知关面板，实体电源键用于结束或恢复。");
+                "仅关面板可持续显示高德。按电源键锁屏会暂停地图，解锁后可继续共享。");
         boolean hasRoute=RideService.routeFile(this).isFile();
         routeInfo.setText(importing?"正在读取路线…":hasRoute?(routeDescription.isEmpty()?"路书已导入":routeDescription):"选择一条 GPX 轨迹或路线，沿线显示位置、方向和剩余距离。");
         scan.setEnabled(idle || (editable && (RideService.phoneMapPreview || RideService.phoneSpeedPreview)));
@@ -464,6 +470,10 @@ public final class MainActivity extends Activity {
     void startStreet(boolean phone){requestStart(Output.STREET,phone);}
     private void requestMirror(boolean trial) {
         boolean direct=rootSharing.isChecked();
+        if (shareLandscape.isChecked() && !Settings.canDrawOverlays(this)) {
+            chooseOverlayOption(shareLandscape,ShareStopControl.LANDSCAPE_PREFERENCE,LANDSCAPE_OVERLAY);
+            return;
+        }
         withPermissions(!trial && !JoinedWifi.selected(this),false,()->{
             if (direct && !RideService.shareNoticeVisible(this)) {
                 openShareNotificationSettings();
@@ -488,6 +498,61 @@ public final class MainActivity extends Activity {
         settings.putExtra(Settings.EXTRA_APP_PACKAGE,getPackageName());
         if (channel) settings.putExtra(Settings.EXTRA_CHANNEL_ID,RideService.CHANNEL);
         try {startActivity(settings);} catch(ActivityNotFoundException | SecurityException e){message("请在系统设置中打开本应用的通知");}
+    }
+    private void requestResume(Intent request) {
+        if (!RideService.matchesPause(request) || pendingMirror!=null) return;
+        if (getSystemService(android.app.KeyguardManager.class).isKeyguardLocked()
+                || !getSystemService(PowerManager.class).isInteractive()) {
+            message("请先解锁手机，再点继续共享");
+            return;
+        }
+        MirrorRide current=RideService.mirror;
+        if (current==null) return;
+        Intent command=RideService.resumeIntent(this,RideService.class,current);
+        if (current.usesRootCapture()) { sendResume(command); return; }
+        pendingMirror=command;
+        try {
+            startActivityForResult(getSystemService(MediaProjectionManager.class).createScreenCaptureIntent(),SHARE);
+        } catch (RuntimeException e) {
+            pendingMirror=null;
+            message("无法打开系统共享选择器，仪表保持暂停");
+        }
+    }
+    private void sendResume(Intent command) {
+        try { startService(command); }
+        catch (RuntimeException failure) { message("系统未能继续共享，请返回路书再点一次"); }
+    }
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (visible) main.post(this::handleLaunchAction);
+    }
+    @Override protected void onPostResume() {
+        super.onPostResume();
+        handleLaunchAction();
+    }
+    private void handleLaunchAction() {
+        Intent launch=getIntent();
+        if (launch==null || !visible) return;
+        String action=launch.getAction();
+        if (RideService.RESUME_MIRROR.equals(action)) {
+            setIntent(new Intent(this,MainActivity.class));
+            MirrorRide current=RideService.mirror;
+            if (current!=null && !current.usesRootCapture()) requestResume(launch);
+        } else if ("android.service.quicksettings.action.QS_TILE_PREFERENCES".equals(action)) {
+            setIntent(new Intent(this,MainActivity.class));
+            reveal(shareLandscape);
+            if (RideService.active) return;
+            String[] options={"固定横屏","跟随手机"};
+            int selected=getPreferences(0).contains(ShareStopControl.LANDSCAPE_PREFERENCE)
+                    ? (shareLandscape.isChecked()?0:1) : -1;
+            new android.app.AlertDialog.Builder(this).setTitle("投屏方向")
+                    .setSingleChoiceItems(options,selected,(dialog,index)->{
+                        dialog.dismiss();
+                        shareLandscape.setChecked(index==0);
+                        chooseOverlayOption(shareLandscape,ShareStopControl.LANDSCAPE_PREFERENCE,LANDSCAPE_OVERLAY);
+                    }).setNegativeButton("取消",null).show();
+        }
     }
     private void askToShare(PeerPicker.RouteInfo route,boolean direct) {
         starting=false;
@@ -553,14 +618,23 @@ public final class MainActivity extends Activity {
         if (req==OVERLAY || req==LANDSCAPE_OVERLAY) {
             boolean allowed=Settings.canDrawOverlays(this);
             boolean landscape=req==LANDSCAPE_OVERLAY;
-            getPreferences(0).edit().putBoolean(landscape?ShareStopControl.LANDSCAPE_PREFERENCE:ShareStopControl.PREFERENCE,allowed).apply();
-            (landscape?shareLandscape:floatingStop).setChecked(allowed);
-            if (!allowed) message(landscape?"未开启投屏横屏，将保持手机当前方向":"未开启悬浮按钮，仍可从运行通知停止共享");
+            if (!landscape) {
+                getPreferences(0).edit().putBoolean(ShareStopControl.PREFERENCE,allowed).apply();
+                floatingStop.setChecked(allowed);
+            }
+            if (!allowed) message(landscape?"固定横屏需要悬浮窗权限，也可以关闭固定横屏以跟随手机":"未开启悬浮按钮，仍可从运行通知停止共享");
             return;
         }
         if (req==SHARE) {
             Intent start=pendingMirror;
             pendingMirror=null;
+            if (start!=null && RideService.RESUME_MIRROR.equals(start.getAction())) {
+                if (result==RESULT_OK && data!=null && RideService.matchesPause(start)) {
+                    start.putExtra("projectionGrant",data);
+                    sendResume(start);
+                } else if (RideService.matchesPause(start)) message("未重新授权，仪表保持暂停");
+                return;
+            }
             if (result!=RESULT_OK || data==null || start==null) { message("屏幕共享未开始，可重新选择高德地图"); return; }
             start.putExtra("projectionGrant",data);
             // Selecting one app can return this result with AMap already in the foreground.
@@ -620,7 +694,7 @@ public final class MainActivity extends Activity {
     @Override protected void onResume(){super.onResume();visible=true;starting=false;
         peers.resume();
         if (!Settings.canDrawOverlays(this)) getPreferences(0).edit()
-                .remove(ShareStopControl.PREFERENCE).remove(ShareStopControl.LANDSCAPE_PREFERENCE).apply();
+                .remove(ShareStopControl.PREFERENCE).apply();
         floatingStop.setChecked(getPreferences(0).getBoolean(ShareStopControl.PREFERENCE,false));
         shareLandscape.setChecked(getPreferences(0).getBoolean(ShareStopControl.LANDSCAPE_PREFERENCE,false));
         refreshDeparture();
