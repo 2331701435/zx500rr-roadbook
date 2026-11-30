@@ -1,0 +1,24 @@
+{
+  "apk_sha256": "200828cbc458c70ccac43c6a68afa1a4fd562d70e6e863c742434e0bd1869c9f",
+  "runtime": "Android 15 SDK emulator, API 35; installed APK hash verified; ordinary application UID",
+  "scope": "The sender and receiver used separate Linux network namespaces linked by a virtual Ethernet pair inside the emulator. This exercises interface selection, socket routing, protocol negotiation and video. The actual Wi-Fi Direct radio and 500RR instrument were not present.",
+  "wifi_client": "disabled during tests",
+  "sender_interface": "p2p0, 192.168.13.21/24",
+  "sender_on_link_route": "192.168.13.0/24 dev p2p0, table local_network",
+  "p2p0_has_default_gateway": false,
+  "instrument_address": "192.168.13.1",
+  "user_actions": ["使用已连的仪表 Wi-Fi", "使用此 Wi-Fi", "展开地图、GPX 与测试工具", "发送动态测试图"],
+  "confirmation_displayed": ["Wi-Fi Direct 接口", "p2p0 · 本机 192.168.13.21", "原车抓包中的仪表地址 192.168.13.1"],
+  "peer_observed_connections": [
+    {"source": "192.168.13.21", "destination": "192.168.13.1", "port": 11113},
+    {"source": "192.168.13.21", "destination": "192.168.13.1", "port": 11111}
+  ],
+  "peer_observed_protocol": ["AA BB CC 04", "EY/time", "0x06", "0x00"],
+  "video": {"codec": "H.264", "dimensions": [800, 400], "decoded_pictures": 18, "distinct_luma_planes": 18},
+  "record_after_app_force_stop_and_restart": ["已确认抓包中的仪表地址，投屏握手待验证", "双 TCP 通道已连接，等待仪表 OK", "已收到符合 500RR 参数的仪表 OK", "首帧已发送", "仪表要求结束投屏"],
+  "other_states_on_same_apk": [
+    {"setup": "p2p0 up without IPv4", "app": "无线接口尚未取得 IPv4 地址"},
+    {"setup": "p2p0 up, 192.168.62.21/24", "app": "无线接口已有 IPv4，未找到可用的仪表路由"},
+    {"setup": "p2p0 removed, ordinary Wi-Fi disabled", "app": "未见已连接的 Wi-Fi 或活动的 P2P 接口"}
+  ]
+}

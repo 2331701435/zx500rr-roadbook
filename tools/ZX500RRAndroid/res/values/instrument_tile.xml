@@ -1,0 +1,9 @@
+<resources>
+    <string name="instrument_tile_label">500RR 投屏</string>
+    <string name="module_description">500RR 投屏与框架诊断。启用模块后，框架日志会记录加载状态、框架版本和 API 版本。</string>
+    <style name="InstrumentTileActionTheme" parent="@android:style/Theme.Translucent.NoTitleBar">
+        <item name="android:windowDisablePreview">true</item>
+        <item name="android:windowAnimationStyle">@null</item>
+        <item name="android:backgroundDimEnabled">false</item>
+    </style>
+</resources>
