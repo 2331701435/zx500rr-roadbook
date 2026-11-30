@@ -23,8 +23,7 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP"
           repo=$(gh api repositories/1474515541 --jq .full_name)
-          gh api -H 'Accept: application/vnd.github.raw+json' \
-            "repos/$repo/contents/results/$ASSET?ref=$SOURCE" > "$ASSET"
+          gh api "repos/$repo/contents/results/$ASSET?ref=$SOURCE" --jq .content | base64 --decode > "$ASSET"
           echo "$SHA256  $ASSET" | sha256sum --check
           cat > notes.md <<'NOTES'
           适用于 2025 款 ZX500RR 的安卓停车实测版。手机登录有权访问此仓库的 GitHub 账号，在下方 Assets 中点 APK 即可下载并覆盖安装 0.7.1。
@@ -46,7 +45,9 @@ jobs:
           asset_id=$(gh api "repos/$repo/releases/$id/assets" \
             --jq '.[] | select(.name == "ZX500RR-Android-LSPosed-0.7.2.apk" and .state == "uploaded") | .id')
           test -n "$asset_id"
-          gh api -H 'Accept: application/octet-stream' "repos/$repo/releases/assets/$asset_id" > verified.apk
+          curl --fail --silent --show-error --location -H "Authorization: Bearer $GH_TOKEN" \
+            -H 'Accept: application/octet-stream' "https://api.github.com/repos/$repo/releases/assets/$asset_id" \
+            --output verified.apk
           echo "$SHA256  verified.apk" | sha256sum --check
           if test "$(jq -r .isDraft <<< "$info")" = true; then
             gh release edit "$TAG" --repo "$repo" --draft=false
