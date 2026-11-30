@@ -1,0 +1,59 @@
+name: Publish Android 0.7.5 test APK
+on:
+  push:
+    branches: [release/android-0.7.5]
+    paths: [.github/workflows/release-android-0.7.5.yml]
+permissions:
+  contents: write
+concurrency: publish-500rr-android-v0.7.5
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE: 18369dec53c110efc39e1d732f96bee51720c807
+      ASSET: ZX500RR-Android-LSPosed-0.7.5.apk
+      SHA256: e12c9942b59905659664b066eca6ee0a0b5a53bc04a9eb54342f68f208a9e033
+      TAG: v0.7.5
+    steps:
+      - name: Upload, verify and publish the signed APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          repo=$(gh api repositories/1474515541 --jq 'select(.private == true and .full_name == "2331701435/zx500rr-roadbook") | .full_name')
+          test -n "$repo"
+          gh api "repos/$repo/contents/results/$ASSET?ref=$SOURCE" --jq .content | base64 --decode > "$ASSET"
+          echo "$SHA256  $ASSET" | sha256sum --check
+          cat > notes.md <<'NOTES'
+          2025 款 ZX500RR 车主请在手机浏览器登录能访问此私有仓库的 GitHub 账号，下载下方 APK 覆盖安装 0.7.4。
+          
+          在高德选好摩托车路线后，点「500RR 投屏」磁贴。首次可选「固定横屏」，按提示允许路书显示悬浮窗。要保持导航画面，请让路书自动关闭手机物理面板。按电源键真正锁屏后仪表会显示暂停画面，解锁后点「继续共享」。系统屏幕共享还需重新选择要共享的窗口。
+          
+          Android 15 模拟器已验证旋转、暂停和恢复；真实 ColorOS、高德和原车仪表组合待车旁验证。
+          NOTES
+          printf '\nAPK SHA-256: `%s`\n' "$SHA256" >> notes.md
+          if ! gh release view "$TAG" --repo "$repo" --json tagName >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$repo" --draft --prerelease --target "$SOURCE" \
+              --title '500RR 路书 0.7.5 · Android 实车测试版' --notes-file notes.md
+          fi
+          info=$(gh release view "$TAG" --repo "$repo" --json databaseId,isDraft,assets,targetCommitish)
+          test "$(jq -r .targetCommitish <<< "$info")" = "$SOURCE"
+          if ! jq -e --arg name "$ASSET" '.assets | any(.name == $name)' <<< "$info" >/dev/null; then
+            test "$(jq -r .isDraft <<< "$info")" = true
+            gh release upload "$TAG" "$ASSET" --repo "$repo"
+          fi
+          id=$(jq -r .databaseId <<< "$info")
+          asset_id=$(gh api "repos/$repo/releases/$id/assets" \
+            --jq '.[] | select(.name == "ZX500RR-Android-LSPosed-0.7.5.apk" and .state == "uploaded") | .id')
+          test -n "$asset_id"
+          curl --fail --silent --show-error --location -H "Authorization: Bearer $GH_TOKEN" \
+            -H 'Accept: application/octet-stream' "https://api.github.com/repos/$repo/releases/assets/$asset_id" \
+            --output verified.apk
+          echo "$SHA256  verified.apk" | sha256sum --check
+          if test "$(jq -r .isDraft <<< "$info")" = true; then
+            gh release edit "$TAG" --repo "$repo" --draft=false
+          fi
+          test "$(gh api "repos/$repo/git/ref/tags/$TAG" --jq .object.sha)" = "$SOURCE"
+          gh release view "$TAG" --repo "$repo" --json url,isDraft,isPrerelease
