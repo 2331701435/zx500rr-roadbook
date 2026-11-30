@@ -1,0 +1,54 @@
+name: Publish Android 0.7.2 test APK
+on:
+  push:
+    branches: [release/android-0.7.2]
+    paths: [.github/workflows/release-android-0.7.2.yml]
+permissions:
+  contents: write
+concurrency: publish-500rr-android-v0.7.2
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE: 0a8ad00842e3d6c57e77a2e2bc06792438b5b9bb
+      ASSET: ZX500RR-Android-LSPosed-0.7.2.apk
+      SHA256: 200828cbc458c70ccac43c6a68afa1a4fd562d70e6e863c742434e0bd1869c9f
+      TAG: v0.7.2
+    steps:
+      - name: Upload, verify and publish the signed APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          repo=$(gh api repositories/1474515541 --jq .full_name)
+          gh api -H 'Accept: application/vnd.github.raw+json' \
+            "repos/$repo/contents/results/$ASSET?ref=$SOURCE" > "$ASSET"
+          echo "$SHA256  $ASSET" | sha256sum --check
+          cat > notes.md <<'NOTES'
+          适用于 2025 款 ZX500RR 的安卓停车实测版。手机登录有权访问此仓库的 GitHub 账号，在下方 Assets 中点 APK 即可下载并覆盖安装 0.7.1。
+
+          开启仪表投屏，连接其无线网络，在路书中点「使用已连的仪表 Wi-Fi」。确认后点「展开地图、GPX 与测试工具」→「发送动态测试图」。无默认网关的连接已在模拟仪表验证，原车持续显示待实测。
+          NOTES
+          printf '\nAPK SHA-256: `%s`\n' "$SHA256" >> notes.md
+          if ! gh release view "$TAG" --repo "$repo" --json tagName >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$repo" --draft --prerelease --target "$SOURCE" \
+              --title '500RR 路书 0.7.2 · Android 实车测试版' --notes-file notes.md
+          fi
+          info=$(gh release view "$TAG" --repo "$repo" --json databaseId,isDraft,assets,targetCommitish)
+          test "$(jq -r .targetCommitish <<< "$info")" = "$SOURCE"
+          if ! jq -e --arg name "$ASSET" '.assets | any(.name == $name)' <<< "$info" >/dev/null; then
+            test "$(jq -r .isDraft <<< "$info")" = true
+            gh release upload "$TAG" "$ASSET" --repo "$repo"
+          fi
+          id=$(jq -r .databaseId <<< "$info")
+          asset_id=$(gh api "repos/$repo/releases/$id/assets" \
+            --jq '.[] | select(.name == "ZX500RR-Android-LSPosed-0.7.2.apk" and .state == "uploaded") | .id')
+          test -n "$asset_id"
+          gh api -H 'Accept: application/octet-stream' "repos/$repo/releases/assets/$asset_id" > verified.apk
+          echo "$SHA256  verified.apk" | sha256sum --check
+          if test "$(jq -r .isDraft <<< "$info")" = true; then
+            gh release edit "$TAG" --repo "$repo" --draft=false
+          fi
+          gh release view "$TAG" --repo "$repo" --json url,isDraft,isPrerelease
