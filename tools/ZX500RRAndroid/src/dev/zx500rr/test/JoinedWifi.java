@@ -35,17 +35,29 @@ final class JoinedWifi {
     static final String NO_LINK = "未见已连接的 Wi-Fi 或活动的 P2P 接口";
     static final String NO_IPV4 = "无线接口尚未取得 IPv4 地址";
     static final String NO_ROUTE = "无线接口已有 IPv4，未找到可用的仪表路由";
-    // 2025 ZX500RR, capture_B_203531.pcap, records 449 and 452.
-    private static final InetAddress CAPTURED_HOST = capturedHost();
+    enum Profile {
+        ZX2025(13, "2025 款原车抓包中的仪表地址 "),
+        ZX2026(21, "2026 款实验仪表地址 ");
+
+        final InetAddress expectedHost;
+        final String fallbackLabel;
+        Profile(int subnet, String fallbackLabel) {
+            this.fallbackLabel = fallbackLabel;
+            try { expectedHost = InetAddress.getByAddress(new byte[]{(byte)192, (byte)168, (byte)subnet, 1}); }
+            catch (UnknownHostException impossible) { throw new AssertionError(impossible); }
+        }
+    }
     private static volatile Candidate session;
 
     static final class Candidate {
+        final Profile profile;
         final PeerPicker.RouteInfo endpoint;
         final String iface, ssid;
         final boolean captured;
         final int index;
 
-        Candidate(PeerPicker.RouteInfo endpoint, String iface, String ssid, boolean captured, int index) {
+        Candidate(Profile profile, PeerPicker.RouteInfo endpoint, String iface, String ssid, boolean captured, int index) {
+            this.profile = profile;
             this.endpoint = endpoint;
             this.iface = iface;
             this.ssid = ssid;
@@ -54,7 +66,7 @@ final class JoinedWifi {
         }
 
         boolean same(Candidate other) {
-            return other != null && index == other.index && captured == other.captured
+            return other != null && profile == other.profile && index == other.index && captured == other.captured
                     && Objects.equals(endpoint.network, other.endpoint.network)
                     && endpoint.host.equals(other.endpoint.host) && endpoint.local.equals(other.endpoint.local)
                     && iface.equals(other.iface) && Objects.equals(ssid, other.ssid);
@@ -63,16 +75,14 @@ final class JoinedWifi {
         String description() {
             String name = ssid != null ? ssid : p2pName(iface) ? "Wi-Fi Direct 接口" : "系统未提供 Wi-Fi 名称";
             return name + "\n" + iface + " · 本机 " + endpoint.local.getHostAddress()
-                    + "\n" + (captured ? "原车抓包中的仪表地址 " : "系统报告的 Wi-Fi 网关 ") + endpoint.host.getHostAddress();
+                    + "\n" + (captured ? profile.fallbackLabel : "系统报告的 Wi-Fi 网关 ") + endpoint.host.getHostAddress();
         }
     }
 
-    private static InetAddress capturedHost() {
-        try { return InetAddress.getByAddress(new byte[]{(byte)192,(byte)168,13,1}); }
-        catch (UnknownHostException impossible) { throw new AssertionError(impossible); }
-    }
-
     static final class Links {
+        final Profile profile;
+        Links() { this(Profile.ZX2025); }
+        Links(Profile profile) { this.profile = profile; }
         final ArrayList<Candidate> candidates = new ArrayList<>();
         final HashSet<String> managed = new HashSet<>();
         boolean wireless, ipv4;
@@ -91,26 +101,28 @@ final class JoinedWifi {
                 if (addr.getAddress() instanceof Inet4Address) ipv4 = true;
             }
             PeerPicker.RouteInfo route = gateway(network, link);
+            // Experimental 2026 is explicit. Do not send to an unrelated Wi-Fi gateway.
+            if (profile == Profile.ZX2026 && route != null && !profile.expectedHost.equals(route.host)) route = null;
             boolean captured = route == null;
             if (captured) {
-                LinkAddress local = bestLocal(link.getLinkAddresses(), CAPTURED_HOST);
-                if (local == null || !directRoute(link, local)) return;
-                route = new PeerPicker.RouteInfo(CAPTURED_HOST, local.getAddress(), network);
+                LinkAddress local = bestLocal(link.getLinkAddresses(), profile.expectedHost);
+                if (local == null || !directRoute(link, local, profile.expectedHost)) return;
+                route = new PeerPicker.RouteInfo(profile.expectedHost, local.getAddress(), network);
             }
             String ssid = null;
             if (Build.VERSION.SDK_INT >= 29 && caps.getTransportInfo() instanceof WifiInfo) {
                 String raw = ((WifiInfo)caps.getTransportInfo()).getSSID();
                 if (raw != null && !"<unknown ssid>".equalsIgnoreCase(raw) && !raw.isEmpty()) ssid = raw;
             }
-            candidates.add(new Candidate(route, link.getInterfaceName(), ssid, captured, 0));
+            candidates.add(new Candidate(profile, route, link.getInterfaceName(), ssid, captured, 0));
         }
 
         void p2p(String name, int index, InetAddress local, int prefix) {
             if (managed.contains(name) || !p2pName(name) || index <= 0) return;
             wireless = true;
             if (local instanceof Inet4Address) ipv4 = true;
-            if (sameLan(local, prefix, CAPTURED_HOST)) candidates.add(new Candidate(
-                    new PeerPicker.RouteInfo(CAPTURED_HOST, local, null), name, null, true, index));
+            if (sameLan(local, prefix, profile.expectedHost)) candidates.add(new Candidate(profile,
+                    new PeerPicker.RouteInfo(profile.expectedHost, local, null), name, null, true, index));
         }
     }
 
@@ -139,7 +151,11 @@ final class JoinedWifi {
     }
 
     static void choose(Activity activity, PeerPicker.Listener status, Runnable selected) {
-        Links links = inspect(activity);
+        choose(activity, Profile.ZX2025, status, selected);
+    }
+
+    static void choose(Activity activity, Profile profile, PeerPicker.Listener status, Runnable selected) {
+        Links links = inspect(activity, profile);
         ArrayList<Candidate> networks = links.candidates;
         if (networks.isEmpty()) {
             status.status(links.missing());
@@ -165,14 +181,16 @@ final class JoinedWifi {
     }
 
     private static void confirm(Activity activity, Candidate candidate, PeerPicker.Listener status, Runnable selected) {
-        new AlertDialog.Builder(activity).setTitle("将此 Wi-Fi 用于 500RR 投屏？")
+        new AlertDialog.Builder(activity).setTitle(candidate.profile == Profile.ZX2026
+                ? "将此 Wi-Fi 用于 2026 款 500RR 投屏（实验）？" : "将此 Wi-Fi 用于 500RR 投屏？")
                 .setMessage(candidate.description() + "\n\n请核对这是自己的仪表网络。开始投屏时，路书会在此连接上核验仪表。")
                 .setPositiveButton("使用此 Wi-Fi", (dialog, which) -> {
                     Candidate fresh = current(activity, candidate);
                     if (fresh == null) { status.status(RESELECT); return; }
                     session = fresh;
                     activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(MODE, true).apply();
-                    status.status((fresh.captured ? "已选抓包地址 · " : "已选当前 Wi-Fi · ") + fresh.endpoint.host.getHostAddress() + "，开始投屏时核验仪表");
+                    status.status((fresh.profile == Profile.ZX2026 ? "已选当前 Wi-Fi · 2026 款（实验） · "
+                            : fresh.captured ? "已选抓包地址 · " : "已选当前 Wi-Fi · ") + fresh.endpoint.host.getHostAddress() + "，开始投屏时核验仪表");
                     selected.run();
                 }).setNegativeButton("取消", (dialog, which) -> status.status(ConnectionRecord.CANCELLED))
                 .setOnCancelListener(dialog -> status.status(ConnectionRecord.CANCELLED)).show();
@@ -185,12 +203,12 @@ final class JoinedWifi {
 
     private static Candidate current(Context context, Candidate previous) {
         if (previous == null) return null;
-        for (Candidate now : inspect(context).candidates) if (previous.same(now)) return now;
+        for (Candidate now : inspect(context, previous.profile).candidates) if (previous.same(now)) return now;
         return null;
     }
 
-    private static Links inspect(Context context) {
-        Links links = new Links();
+    private static Links inspect(Context context, Profile profile) {
+        Links links = new Links(profile);
         ConnectivityManager manager = context.getSystemService(ConnectivityManager.class);
         if (manager != null) {
             for (Network network : manager.getAllNetworks()) {
@@ -244,14 +262,14 @@ final class JoinedWifi {
         return Build.VERSION.SDK_INT < 33 || route.getType() == RouteInfo.RTN_UNICAST;
     }
 
-    private static boolean directRoute(LinkProperties link, LinkAddress local) {
+    private static boolean directRoute(LinkProperties link, LinkAddress local, InetAddress host) {
         // Android may publish the assigned on-link prefix without duplicating it in getRoutes().
         // An explicit equal or more specific route wins over that prefix.
         int best = local.getPrefixLength();
         boolean direct = true;
         for (RouteInfo r : link.getRoutes()) {
             int prefix = r.getDestination().getPrefixLength();
-            if (!link.getInterfaceName().equals(r.getInterface()) || !r.matches(CAPTURED_HOST) || prefix < best) continue;
+            if (!link.getInterfaceName().equals(r.getInterface()) || !r.matches(host) || prefix < best) continue;
             boolean onLink = unicast(r) && (r.getGateway() == null || r.getGateway().isAnyLocalAddress());
             direct = prefix == best ? direct && onLink : onLink;
             best = prefix;

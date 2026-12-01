@@ -8,6 +8,9 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Typeface;
 import android.location.LocationManager;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.provider.Settings;
@@ -30,8 +33,8 @@ final class DepartureCheck {
         return RideService.shareNoticeVisible(context) ? pair : pair + " · 运行通知待开启";
     }
 
-    static void show(MainActivity activity, Runnable scan, Runnable chooseWifi, Runnable setupOverlay,
-                     Runnable openNotifications, Runnable setupRoot, Runnable addTile) {
+    static AlertDialog show(MainActivity activity, Runnable scan, Runnable chooseWifi, Runnable setupOverlay,
+                     Runnable openNotifications, Runnable addTile) {
         ScrollView scroll = new ScrollView(activity);
         LinearLayout rows = new LinearLayout(activity);
         rows.setOrientation(LinearLayout.VERTICAL);
@@ -49,6 +52,8 @@ final class DepartureCheck {
                 : "已在系统 Wi-Fi 设置连上仪表时，直接使用当前网络";
         row(rows, dialog, "仪表 Wi-Fi", wifiStatus, !idle ? null : wifiOn ? "使用已连的仪表 Wi-Fi" : "打开 Wi-Fi 设置",
                 wifiOn ? chooseWifi : () -> settings(activity, Settings.ACTION_WIFI_SETTINGS));
+        row(rows, dialog, "手机上网", internetStatus(activity), "打开网络设置",
+                () -> settings(activity, Settings.ACTION_WIRELESS_SETTINGS));
 
         boolean modern = Build.VERSION.SDK_INT >= 33;
         String permission = modern ? Manifest.permission.NEARBY_WIFI_DEVICES : Manifest.permission.ACCESS_FINE_LOCATION;
@@ -73,19 +78,46 @@ final class DepartureCheck {
         boolean notices = RideService.shareNoticeVisible(activity);
         row(rows, dialog, "运行通知", notices ? "已允许，可从通知停止投屏" : "当前无法显示投屏通知",
                 !notices && idle ? "设置通知" : null, openNotifications);
-        boolean root = MainActivity.directShareEnabled(activity);
-        row(rows, dialog, "快捷整屏共享", root ? "root 模式已开启，授权在实际共享时验证" : "root 模式已关闭",
-                !root && idle ? "设置共享模式" : null, setupRoot);
+        row(rows, dialog, "投屏方式", "Root 整屏共享，首次投屏请在 Root 管理器中授权", null, null);
 
         boolean wantsOverlay = activity.getPreferences(Context.MODE_PRIVATE).getBoolean(ShareStopControl.PREFERENCE, false);
         boolean overlayReady = wantsOverlay && Settings.canDrawOverlays(activity);
         String overlay = overlayReady ? "已开启，可点悬浮按钮停止投屏" : "可选 · 悬浮停止按钮未开启";
-        if (root && !overlayReady && "PGEM10".equalsIgnoreCase(Build.MODEL))
+        if (!overlayReady && "PGEM10".equalsIgnoreCase(Build.MODEL))
             overlay += "。本机实测开启后可在高德前台持续编码";
-        row(rows, dialog, "悬浮停止按钮", overlay, root && !overlayReady && idle ? "设置悬浮按钮" : null, setupOverlay);
+        row(rows, dialog, "悬浮停止按钮", overlay, !overlayReady && idle ? "设置悬浮按钮" : null, setupOverlay);
         row(rows, dialog, "下拉快捷开关", "高德开始导航后，下拉点「500RR 投屏」",
-                root && idle ? (Build.VERSION.SDK_INT >= 33 ? "添加开关" : "查看添加方法") : null, addTile);
+                idle ? (Build.VERSION.SDK_INT >= 33 ? "添加开关" : "查看添加方法") : null, addTile);
         dialog.show();
+        return dialog;
+    }
+
+    static String internetStatus(Context context) {
+        ConnectivityManager manager = context.getSystemService(ConnectivityManager.class);
+        if (manager == null) return "系统未提供网络状态";
+        Network active = manager.getActiveNetwork();
+        NetworkCapabilities current = active == null ? null : manager.getNetworkCapabilities(active);
+        String status = "路书当前没有可用的默认网络";
+        if (current != null) {
+            String transport;
+            if (current.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) transport = "VPN";
+            else if (current.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) transport = "Wi-Fi";
+            else if (current.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) transport = "移动数据";
+            else transport = "其他网络";
+            status = "路书当前默认使用" + transport;
+            if (current.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) return status + "，系统已验证可上网";
+            status += "，系统尚未验证可上网";
+        }
+        for (Network network : manager.getAllNetworks()) {
+            if (network.equals(active)) continue;
+            NetworkCapabilities caps = manager.getNetworkCapabilities(network);
+            if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                    && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                    && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                return status + "。另有一条已验证的移动数据连接";
+            }
+        }
+        return status + "。请检查移动数据及高德的联网权限";
     }
 
     private static boolean locationOn(Context context) {

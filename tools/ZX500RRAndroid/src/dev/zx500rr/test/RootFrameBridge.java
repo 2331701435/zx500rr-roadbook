@@ -121,7 +121,7 @@ final class RootFrameBridge implements AutoCloseable {
                 lastProgress = SystemClock.elapsedRealtime();
             }
             if (waitForCodec && SystemClock.elapsedRealtime() - lastProgress > 10000)
-                throw new IOException("Root 共享视频转码超时，可以使用系统共享");
+                throw new IOException("Root 共享视频转码超时。请结束其他录屏，再从高德重新投屏");
         }
     }
 

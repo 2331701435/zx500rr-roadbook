@@ -17,20 +17,36 @@ final class RootScreenSource implements InstrumentSession.VideoSource, AutoClose
     private final String apk;
     private final PowerManager power;
     private final KeyguardManager keyguard;
+    private final int landscapeRotation;
+    private final Runnable onLocked;
     private boolean used;
     private volatile boolean closed;
+    private volatile boolean sawLock;
     private volatile long armedAt;
-    private volatile boolean receivedData;
     private volatile String failure;
 
     RootScreenSource(Context context) {
+        this(context, () -> {});
+    }
+
+    RootScreenSource(Context context, Runnable onLocked) {
+        this(context, onLocked, -1);
+    }
+
+    RootScreenSource(Context context, Runnable onLocked, int landscapeRotation) {
+        this.landscapeRotation = landscapeRotation;
         apk = context.getApplicationInfo().sourceDir;
         power = context.getSystemService(PowerManager.class);
         keyguard = context.getSystemService(KeyguardManager.class);
+        this.onLocked = onLocked;
     }
 
     private boolean unlocked() {
-        return power.isInteractive() && !keyguard.isKeyguardLocked();
+        if (sawLock) return false;
+        if (power.isInteractive() && !keyguard.isKeyguardLocked()) return true;
+        sawLock = true;
+        onLocked.run();
+        return false;
     }
 
     @Override public void stream(int width, int height, int fps, TestEncoder.Sink sink) throws Exception {
@@ -43,14 +59,16 @@ final class RootScreenSource implements InstrumentSession.VideoSource, AutoClose
         if (!unlocked()) throw new IOException("解锁手机后才能开始 Root 共享");
         // No executable is copied out to writable storage. Only the guard in our installed APK runs.
         String command = "export CLASSPATH='" + apk.replace("'", "'\\''")
-                + "'\nexec /system/bin/app_process /system/bin " + ScreenrecordGuard.class.getName();
+                + "'\nexec /system/bin/app_process /system/bin " + ScreenrecordGuard.class.getName()
+                + (landscapeRotation < 0 ? "" : " " + landscapeRotation);
         Process process;
         try { process = new ProcessBuilder("su", "-c", command).start(); }
         catch (IOException e) { throw new IOException("找不到可用的 su，请检查手机的 root 管理器", e); }
         Thread diagnostics = new Thread(() -> drainErrors(process), "500RR-record-diagnostics");
         diagnostics.setDaemon(true);
         diagnostics.start();
-        Thread owner = new Thread(() -> supervise(process, sink), "500RR-record-lease");
+        RootCaptureOutput output = new RootCaptureOutput(() -> !closed && sink.running() && unlocked(), sink::send);
+        Thread owner = new Thread(() -> supervise(process, sink, output), "500RR-record-lease");
         owner.setDaemon(true);
         owner.start();
         try (DataInputStream video = new DataInputStream(new BufferedInputStream(process.getInputStream()))) {
@@ -63,9 +81,6 @@ final class RootScreenSource implements InstrumentSession.VideoSource, AutoClose
             commands.flush();
             armedAt = SystemClock.elapsedRealtime();
             byte[] chunk = new byte[ScreenrecordGuard.CHUNK];
-            AvcPackets.Output output = (data, picture) -> {
-                if (!closed && sink.running()) sink.send(data, picture);
-            };
             AnnexBStream parser = new AnnexBStream(output);
             while (!closed && sink.running()) {
                 int n = video.readInt();
@@ -76,7 +91,6 @@ final class RootScreenSource implements InstrumentSession.VideoSource, AutoClose
                     parser = new AnnexBStream(output);
                 } else {
                     video.readFully(chunk, 0, n);
-                    receivedData = true;
                     parser.feed(chunk, n);
                 }
             }
@@ -102,7 +116,7 @@ final class RootScreenSource implements InstrumentSession.VideoSource, AutoClose
         } catch (IOException ignored) { }
     }
 
-    private void supervise(Process process, TestEncoder.Sink sink) {
+    private void supervise(Process process, TestEncoder.Sink sink, RootCaptureOutput output) {
         long requestedAt = SystemClock.elapsedRealtime();
         try {
             OutputStream commands = process.getOutputStream();
@@ -114,8 +128,8 @@ final class RootScreenSource implements InstrumentSession.VideoSource, AutoClose
                     failure = "Root 授权等待超时，请检查手机上的授权提示"; break;
                 }
                 if (start != 0) {
-                    if (!receivedData && now - start > 30000) {
-                        failure = "系统录屏 30 秒没有输出 H.264，请尝试系统共享模式"; break;
+                    if (output.firstPictureTimedOut(now - start)) {
+                        failure = "系统录屏 30 秒内未送出完整首帧。请检查路书的 Root 授权，在高德前台重试"; break;
                     }
                     commands.write('H');
                     commands.flush();
@@ -128,7 +142,7 @@ final class RootScreenSource implements InstrumentSession.VideoSource, AutoClose
         finally {
             try { process.getOutputStream().close(); } catch (IOException ignored) {}
             try {
-                if (!process.waitFor(2, TimeUnit.SECONDS)) process.destroyForcibly();
+                if (!process.waitFor(landscapeRotation < 0 ? 2 : 12, TimeUnit.SECONDS)) process.destroyForcibly();
             } catch (InterruptedException e) { process.destroyForcibly(); Thread.currentThread().interrupt(); }
         }
     }

@@ -1,5 +1,6 @@
 package dev.zx500rr.test;
 
+import android.net.LocalServerSocket;
 import android.os.SystemClock;
 import android.system.Os;
 import android.system.OsConstants;
@@ -28,8 +29,9 @@ public final class ScreenrecordGuard {
         ScreenrecordGuard session = new ScreenrecordGuard();
         DataOutputStream wire = new DataOutputStream(System.out);
         try {
-            if (android.os.Process.myUid() != 0 || args.length != 0)
-                throw new IOException("没有取得本次 Root 授权");
+            if (android.os.Process.myUid() != 0 || args.length > 1
+                    || (args.length == 1 && !args[0].matches("[0-3]")))
+                throw new IOException("没有取得本次 Root 授权，或横屏方向无效");
             wire.writeInt(MAGIC);
             wire.flush();
             // The app confirms it is still running and unlocked *after* the root prompt.
@@ -37,7 +39,8 @@ public final class ScreenrecordGuard {
                 Thread lease = new Thread(session::watchParent, "500RR-record-owner");
                 lease.setDaemon(true);
                 lease.start();
-                session.record(wire);
+                if (args.length == 0) session.record(wire);
+                else session.recordLandscape(wire, Integer.parseInt(args[0]));
             }
         } catch (Exception e) {
             result = 1;
@@ -50,6 +53,48 @@ public final class ScreenrecordGuard {
             session.stopRecorder();
         }
         System.exit(result);
+    }
+
+    private void recordLandscape(DataOutputStream wire, int angle) throws Exception {
+        LocalServerSocket lease;
+        try {
+            lease = new LocalServerSocket("dev.zx500rr.test.tile-rotation-lease");
+        } catch (IOException busy) {
+            throw new IOException("上一次横屏会话尚未清理，请稍候再试", busy);
+        }
+        try (LocalServerSocket exclusive = lease;
+                TileRotation rotation = new TileRotation(ScreenrecordGuard::windowCommand)) {
+            rotation.lock(angle, () -> stopped);
+            if (!stopped) record(wire);
+        }
+    }
+
+    private static String windowCommand(String... args) throws IOException {
+        String[] command = new String[args.length + 2];
+        command[0] = "/system/bin/cmd";
+        command[1] = "window";
+        System.arraycopy(args, 0, command, 2, args.length);
+        Process child = new ProcessBuilder(command).redirectErrorStream(true).start();
+        try (InputStream reply = child.getInputStream()) {
+            child.getOutputStream().close();
+            if (!child.waitFor(2, TimeUnit.SECONDS) || child.exitValue() != 0)
+                throw new IOException("此系统无法执行锁定或恢复旋转：" + args[0]);
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            byte[] buffer = new byte[256];
+            int count;
+            while ((count = reply.read(buffer)) != -1) {
+                if (bytes.size() + count > 1024) throw new IOException("旋转命令返回异常");
+                bytes.write(buffer, 0, count);
+            }
+            String value = new String(bytes.toByteArray(), StandardCharsets.UTF_8).trim();
+            if (args.length > 1 && !value.isEmpty()) throw new IOException("旋转命令未成功");
+            return value;
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IOException("旋转命令已中断", interrupted);
+        } finally {
+            if (child.isAlive()) child.destroyForcibly();
+        }
     }
 
     private static int command(int timeout) throws Exception {

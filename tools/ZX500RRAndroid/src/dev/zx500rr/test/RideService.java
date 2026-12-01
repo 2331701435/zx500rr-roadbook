@@ -23,6 +23,8 @@ public final class RideService extends Service implements LocationListener {
     static final String STOP = "dev.zx500rr.test.STOP";
     static final String ATTACH = "dev.zx500rr.test.ATTACH";
     static final String PANEL = "dev.zx500rr.test.PANEL";
+    static final String RESUME_MIRROR = "dev.zx500rr.test.RESUME_MIRROR";
+    static volatile long mirrorId;
     static final String TILE_START = "dev.zx500rr.test.TILE_START";
     static final String TILE_STOP = "dev.zx500rr.test.TILE_STOP";
     static final String CHANNEL = "ride";
@@ -34,12 +36,14 @@ public final class RideService extends Service implements LocationListener {
     static volatile int fixes, frames, darkFixes, darkFrames;
     static volatile MirrorRide mirror;
     static volatile boolean lastMirror, lastTrial;
-    private boolean mirrorMode, rootCapture;
+    private boolean mirrorMode;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private volatile long generation;
     private boolean navigation, phoneOnly, mapHints, street;
     static volatile boolean phoneMapPreview;
+    static volatile long previewId;
+    private static long nextPreviewId = SystemClock.elapsedRealtimeNanos();
     private PowerManager power;
     private PowerManager.WakeLock cpu;
     private WifiManager.WifiLock wifi;
@@ -55,13 +59,12 @@ public final class RideService extends Service implements LocationListener {
     private final BroadcastReceiver screen = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent i) {
             long now = SystemClock.elapsedRealtime();
-            if (rootCapture && Intent.ACTION_USER_BACKGROUND.equals(i.getAction())) {
+            if (mirror != null && Intent.ACTION_USER_BACKGROUND.equals(i.getAction())) {
                 finishRide("已切换系统用户，整屏共享已停止");
                 return;
             }
             if (mirror != null && Intent.ACTION_SCREEN_OFF.equals(i.getAction())) {
-                finishRide("系统已息屏，已结束共享并请求恢复面板");
-                return;
+                mirror.screenOff();
             }
             if (Intent.ACTION_SCREEN_OFF.equals(i.getAction()) && darkSinceMs < 0) darkSinceMs = now;
             if (Intent.ACTION_SCREEN_ON.equals(i.getAction()) && darkSinceMs >= 0) {
@@ -114,9 +117,26 @@ public final class RideService extends Service implements LocationListener {
             else if (!active) stopSelf(id);
             return START_NOT_STICKY;
         }
-        if (active) {
-            if (ATTACH.equals(intent.getAction()) && street && phoneOnly) {
+        if (RESUME_MIRROR.equals(intent.getAction())) {
+            if (matchesPause(intent)) {
                 try {
+                    if (!mirror.resumeAfterUnlock())
+                        Toast.makeText(this,"请先解锁手机，再点继续共享",Toast.LENGTH_SHORT).show();
+                } catch (Exception e) {
+                    Toast.makeText(this,"继续共享失败 · "+reason(e),Toast.LENGTH_LONG).show();
+                }
+            } else if (!active) stopSelf(id);
+            return START_NOT_STICKY;
+        }
+        if (ATTACH.equals(intent.getAction())) {
+            if (!active) {
+                stopSelf(id);
+                return START_NOT_STICKY;
+            }
+            long targetPreview = intent.getLongExtra("previewId", 0L);
+            if (targetPreview != 0 && previewId == targetPreview && phoneOnly && street) {
+                try {
+                    previewId=0;
                     phoneOnly=false;
                     phoneMapPreview=false;
                     promote();
@@ -128,67 +148,72 @@ public final class RideService extends Service implements LocationListener {
             }
             return START_NOT_STICKY;
         }
+        if (active) return START_NOT_STICKY;
         tileSession = TILE_START.equals(intent.getAction());
         navigation = intent.getBooleanExtra("nav", false);
         mapHints = intent.getBooleanExtra("mapHints", false);
         phoneOnly = intent.getBooleanExtra("phone", false);
         street = intent.getBooleanExtra("streets",false);
         mirrorMode = tileSession || intent.getBooleanExtra("mirror", false);
-        rootCapture = tileSession || (mirrorMode && intent.getBooleanExtra("rootCapture", false));
         lastMirror = mirrorMode;
         lastTrial = mirrorMode && phoneOnly;
         if (mirrorMode) shareToSave = new LastShare(phoneOnly, tileSession);
         phoneMapPreview=street && phoneOnly;
+        previewId = phoneMapPreview ? ++nextPreviewId : 0;
         fixes = frames = darkFixes = darkFrames = 0;
         lastFix = 0;
         darkSinceMs = power.isInteractive() ? -1 : SystemClock.elapsedRealtime();
         lastDarkStartMs = lastDarkEndMs = -1;
         long token = ++generation;
         try {
-            status = tileSession ? "正在查找已选择的 500RR 仪表" : phoneOnly ? "手机独立验证中" : "正在连接仪表";
+            status = tileSession ? "正在查找已选择的 500RR 仪表"
+                    : phoneOnly ? "手机独立验证中" : "正在连接仪表";
+            if (mirrorMode) getSystemService(NotificationManager.class).cancel(TILE_RESULT);
             promote();
-            if (tileSession) {
-                getSystemService(NotificationManager.class).cancel(TILE_RESULT);
-                if (!MainActivity.directShareEnabled(this))
-                    throw new IOException("请先在「500RR 路书」打开「使用 root 一键共享整屏」");
-            }
-            if (rootCapture && !shareNoticeVisible(this))
+            if (mirrorMode && !shareNoticeVisible(this))
                 throw new IOException("请开启运行通知，以便随时停止整屏共享");
             active = true;
             InstrumentTileService.refresh(this);
             if (mirrorMode) {
-                Intent grant = intent.getParcelableExtra("projectionGrant");
-                mirror = new MirrorRide(this, grant, rootCapture, phoneOnly, new MirrorRide.Listener() {
+                mirrorId=SystemClock.elapsedRealtimeNanos();
+                mirror = new MirrorRide(this, phoneOnly, tileSession, new MirrorRide.Listener() {
                     public void panelChanged() {
-                        if (generation == token && active)
+                        if (generation == token && active) {
                             getSystemService(NotificationManager.class).notify(NOTIFICATION, notice());
+                            InstrumentTileService.refresh(RideService.this);
+                        }
                     }
                     public void ended(String reason) {
                         if (generation == token && active) finishRide(reason);
                     }
                     public boolean canDarken() {
                         InstrumentSession current = session;
-                        return generation == token && active && (!tileSession ||
+                        return generation == token && active && (phoneOnly ||
                                 (current != null && current.isNegotiatedAndOpen()));
                     }
                     public void panelFailed(String reason) {
-                        if (generation == token && tileSession)
+                        if (generation == token && active)
                             Toast.makeText(RideService.this,reason,Toast.LENGTH_LONG).show();
                     }
                 });
-                // A projection consent token is consumed once by this service.
-                intent.removeExtra("projectionGrant");
-                if (rootCapture && getSharedPreferences(MainActivity.class.getSimpleName(), MODE_PRIVATE)
-                        .getBoolean(ShareStopControl.PREFERENCE, false)) {
-                    floatingStop = new ShareStopControl(this);
+                SharedPreferences preferences = getSharedPreferences(MainActivity.class.getSimpleName(), MODE_PRIVATE);
+                boolean showStop = preferences.getBoolean(ShareStopControl.PREFERENCE, false);
+                // The root recorder owns the tile rotation lease; the overlay remains optional for manual sharing.
+                boolean landscape = !tileSession && preferences.getBoolean(ShareStopControl.LANDSCAPE_PREFERENCE, false);
+                if (showStop || landscape) {
+                    floatingStop = new ShareStopControl(this, () -> {
+                        if (landscape && generation == token && active)
+                            finishRide("固定横屏所需的悬浮窗权限已关闭，投屏已结束");
+                    });
                     try {
-                        floatingStop.show(() -> {
+                        floatingStop.show(showStop ? () -> {
                             if (generation == token && active) finishRide("已通过悬浮按钮停止共享", false);
-                        });
+                        } : null, landscape);
                     } catch (RuntimeException failure) {
                         floatingStop.close();
                         floatingStop = null;
-                        Toast.makeText(this, "悬浮按钮未显示，可从运行通知停止共享", Toast.LENGTH_LONG).show();
+                        if (landscape) throw new IOException("无法固定横屏，请允许路书显示在其他应用上层，或选择跟随手机");
+                        Toast.makeText(this,"悬浮按钮未显示，可从运行通知停止共享",Toast.LENGTH_LONG).show();
                     }
                 }
             }
@@ -232,8 +257,7 @@ public final class RideService extends Service implements LocationListener {
             boolean legacyPeerScan = tileSession && !JoinedWifi.selected(this) && Build.VERSION.SDK_INT < 33 &&
                     checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)==PackageManager.PERMISSION_GRANTED;
             if(navigation || legacyPeerScan) types|=ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION;
-            if (mirrorMode && !rootCapture) types |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION;
-            if (rootCapture && phoneOnly && Build.VERSION.SDK_INT >= 34)
+            if (mirrorMode && phoneOnly && Build.VERSION.SDK_INT >= 34)
                 types |= ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE;
             startForeground(NOTIFICATION,notice(),types);
         } else startForeground(NOTIFICATION,notice());
@@ -244,7 +268,7 @@ public final class RideService extends Service implements LocationListener {
         if (current.panelDark()) darkFrames++;
         if (count == 1) main.post(() -> {
             if (generation != token) return;
-            current.firstPicture(tileSession);
+            current.firstPicture(!phoneOnly);
             InstrumentTileService.refresh(this);
         });
     }
@@ -290,12 +314,14 @@ public final class RideService extends Service implements LocationListener {
                     try {
                         if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED)
                             throw new IllegalStateException("请允许精确位置，再从首页启动");
-                        if (!locations.isProviderEnabled(LocationManager.GPS_PROVIDER))
+                        if (locations == null || !locations.isProviderEnabled(LocationManager.GPS_PROVIDER))
                             throw new IllegalStateException("请先在系统设置打开定位");
                         route = loaded;
                         locations.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000, 0, this, Looper.getMainLooper());
-                        Location known=locations.getLastKnownLocation(LocationManager.GPS_PROVIDER);
-                        if(street && known!=null) onLocationChanged(known);
+                        if (street) {
+                            Location known=locations.getLastKnownLocation(LocationManager.GPS_PROVIDER);
+                            if (known!=null) onLocationChanged(known);
+                        }
                         main.post(checkFix);
                     } catch (Exception e) { finishRide(reason(e)); }
                 });
@@ -355,6 +381,21 @@ public final class RideService extends Service implements LocationListener {
         }
     }
 
+    static boolean matchesPause(Intent request) {
+        MirrorRide current=mirror;
+        long pause=request.getLongExtra("pauseId",0);
+        return active && current!=null && pause!=0 && current.pauseId()==pause &&
+                mirrorId!=0 && mirrorId==request.getLongExtra("mirrorId",0);
+    }
+
+    static Intent resumeIntent(Context context, Class<?> target, MirrorRide current) {
+        long pause=current.pauseId();
+        long sessionId=mirrorId;
+        return new Intent(context,target).setAction(RESUME_MIRROR)
+                .setData(Uri.parse("zx500rr://resume/"+sessionId+"/"+pause))
+                .putExtra("mirrorId",sessionId).putExtra("pauseId",pause);
+    }
+
     private Notification notice() {
         int immutable = PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT;
         PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class), immutable);
@@ -365,13 +406,17 @@ public final class RideService extends Service implements LocationListener {
             .setContentText(mirrorMode ? (mirror == null ? "准备屏幕共享" : mirror.panelStatus()) :
                     phoneOnly ? "正在手机上验证熄屏定位" : "查看仪表连接状态或停止")
             .setContentIntent(open).setOnlyAlertOnce(true).setOngoing(true);
-        if (rootCapture) {
+        if (mirrorMode) {
             builder.setContentTitle(phoneOnly ? "整屏共享测试 · 仅本机" : "整屏共享 · 500RR 仪表");
             if (tileSession && frames == 0) builder.setContentText(status);
             if (Build.VERSION.SDK_INT >= 31)
                 builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
         }
-        if (mirrorMode && mirror != null && mirror.mayToggle()) {
+        if (mirrorMode && mirror != null && mirror.pausedForLock()) {
+            builder.setContentText(mirror.panelStatus());
+            PendingIntent resume=PendingIntent.getService(this,3,resumeIntent(this,RideService.class,mirror),immutable);
+            builder.addAction(new Notification.Action.Builder(null,"继续共享",resume).build());
+        } else if (mirrorMode && mirror != null && mirror.mayToggle()) {
             PendingIntent panel = PendingIntent.getService(this, 2, new Intent(this, RideService.class).setAction(PANEL), immutable);
             String label = mirror.phase() == MirrorRide.Panel.LIT ? "8 秒后关面板" : "取消关屏 / 亮屏";
             builder.addAction(new Notification.Action.Builder(null, label, panel).build());
@@ -400,7 +445,8 @@ public final class RideService extends Service implements LocationListener {
                 point.hasAccuracy() ? point.getAccuracy() : Float.NaN));
     }
     @Override public void onProviderDisabled(String provider) {
-        if (active && navigation) GuideFrame.publish(GuideFrame.message("系统定位已关闭", "请在手机上打开定位"));
+        if (!active || !navigation) return;
+        GuideFrame.publish(GuideFrame.message("系统定位已关闭", "请在手机上打开定位"));
     }
     @Override public void onProviderEnabled(String provider) {}
     @Override public void onStatusChanged(String provider, int availability, Bundle extras) {}
@@ -417,10 +463,13 @@ public final class RideService extends Service implements LocationListener {
         if (result) {
             Toast.makeText(this,message,Toast.LENGTH_LONG).show();
             if (shareNoticeVisible(this)) {
+                String summary=LastShare.shortReason(message);
+                Intent resultPage=new Intent(this,MainActivity.class).setAction(MainActivity.SHOW_LAST_SHARE)
+                        .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
                 Notification report = new Notification.Builder(this,CHANNEL).setSmallIcon(R.drawable.ic_tile_500rr)
-                        .setContentTitle("500RR 快捷投屏已结束").setContentText(message)
-                        .setStyle(new Notification.BigTextStyle().bigText(message))
-                        .setContentIntent(PendingIntent.getActivity(this,0,new Intent(this,MainActivity.class),
+                        .setContentTitle(frames==0 ? "500RR 投屏未送出画面" : "500RR 投屏已结束").setContentText(summary)
+                        .setStyle(new Notification.BigTextStyle().bigText(summary))
+                        .setContentIntent(PendingIntent.getActivity(this,0,resultPage,
                                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT))
                         .setAutoCancel(true).build();
                 getSystemService(NotificationManager.class).notify(TILE_RESULT,report);
@@ -430,6 +479,7 @@ public final class RideService extends Service implements LocationListener {
     }
     private void release(String message) {
         active = false;
+        mirrorId = 0;
         InstrumentSession s;
         RideMap map;
         synchronized (this) { generation++; s = session; session = null; map=RideMap.current; RideMap.current=null; }
@@ -439,6 +489,7 @@ public final class RideService extends Service implements LocationListener {
         }
         if (floatingStop != null) { floatingStop.close(); floatingStop = null; }
         phoneMapPreview=false;
+        previewId=0;
         main.removeCallbacks(checkFix);
         if (locations != null) { try { locations.removeUpdates(this); } catch (RuntimeException ignored) {} }
         tileSession=false;
@@ -471,7 +522,7 @@ public final class RideService extends Service implements LocationListener {
         // The quick-settings dispatcher removes its own short-lived task on every tap.
         boolean appDismissed = rootIntent != null && rootIntent.getComponent() != null &&
                 MainActivity.class.getName().equals(rootIntent.getComponent().getClassName());
-        if (rootCapture && active && appDismissed) finishRide("已关闭应用，整屏共享已停止",false);
+        if (mirrorMode && active && appDismissed) finishRide("已关闭应用，整屏共享已停止",false);
         super.onTaskRemoved(rootIntent);
     }
     @Override public IBinder onBind(Intent intent) { return null; }

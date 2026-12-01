@@ -1,15 +1,10 @@
 package dev.zx500rr.test;
 
-import android.hardware.display.DisplayManager;
-import android.hardware.display.VirtualDisplay;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaCodecList;
 import android.media.MediaFormat;
-import android.media.projection.MediaProjection;
 import android.os.Build;
-import android.os.Handler;
-import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
 import android.view.Surface;
@@ -19,7 +14,6 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.LockSupport;
 
 final class TestEncoder implements AutoCloseable {
@@ -39,23 +33,20 @@ final class TestEncoder implements AutoCloseable {
     private long lastPictureNs;
 
     static void stream(int width, int height, int fps, Sink sink) throws Exception {
+        streamDashboard(width,height,fps,sink,false);
+    }
+
+    static void streamPaused(int width, int height, int fps, Sink sink) throws Exception {
+        streamDashboard(width,height,fps,sink,true);
+    }
+
+    private static void streamDashboard(int width, int height, int fps, Sink sink, boolean paused) throws Exception {
         if (width < 16 || height < 16 || width > 2560 || height > 2560
                 || (width & 1) != 0 || (height & 1) != 0 || fps < 1 || fps > 60)
             throw new IOException("仪表编码参数无效");
         if (!sink.running()) return;
         try (TestEncoder encoder = open(width, height, fps, false)) {
-            encoder.run(fps, sink);
-        }
-    }
-
-    /** The service owns the projection and ends it on cancellation, revocation, or disconnect. */
-    static void streamProjection(MediaProjection projection, int densityDpi, int width, int height,
-                                 int fps, Sink sink) throws Exception {
-        if (projection == null || densityDpi <= 0 || width != 800 || height != 400 || fps < 1 || fps > 60)
-            throw new IOException("仪表屏幕共享参数无效");
-        if (!sink.running()) return;
-        try (TestEncoder encoder = open(width, height, fps, true)) {
-            encoder.mirror(projection, densityDpi, width, height, sink);
+            encoder.run(fps, sink, paused);
         }
     }
 
@@ -127,7 +118,7 @@ final class TestEncoder implements AutoCloseable {
         throw new IOException("没有可用的 H.264 表面编码器（" + width + "×" + height + "）", lastFailure);
     }
 
-    private void run(int fps, Sink sink) throws Exception {
+    private void run(int fps, Sink sink, boolean paused) throws Exception {
         AvcPackets packets = new AvcPackets((data, picture) -> {
             if (sink.running()) sink.send(data, picture);
             if (picture) lastPictureNs = SystemClock.elapsedRealtimeNanos();
@@ -144,47 +135,10 @@ final class TestEncoder implements AutoCloseable {
             }
             if (now - lastPictureNs > 12_000_000_000L)
                 throw new IOException("编码器超过 12 秒没有输出画面");
-            surface.render((now - start) / 1_000_000L, frame++, now);
+            if (paused) surface.renderPaused(now);
+            else surface.render((now - start) / 1_000_000L, frame++, now);
             next += period;
             if (next <= now) next = now + period;
-        }
-    }
-
-    private void mirror(MediaProjection projection, int densityDpi, int width, int height, Sink sink)
-            throws Exception {
-        Handler main = new Handler(Looper.getMainLooper());
-        AtomicBoolean revoked = new AtomicBoolean();
-        MediaProjection.Callback events = new MediaProjection.Callback() {
-            @Override public void onStop() { revoked.set(true); }
-
-            @Override public void onCapturedContentResize(int sourceWidth, int sourceHeight) {
-                // Keep the instrument's 800x400 frame. Android fits and centers the shared window.
-                Log.i(TAG, "系统共享区域 " + sourceWidth + "×" + sourceHeight);
-            }
-        };
-        projection.registerCallback(events, main);
-        VirtualDisplay display = null;
-        try {
-            // Only one createVirtualDisplay() per user grant, including when the map rotates.
-            display = projection.createVirtualDisplay("ZX500RR 导航投屏", width, height, densityDpi,
-                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, input, null, main);
-            if (display == null) throw new IOException("系统未能创建共享画面");
-            AvcPackets packets = new AvcPackets((data, picture) -> {
-                if (!sink.running() || revoked.get()) return;
-                sink.send(data, picture);
-                if (picture) lastPictureNs = SystemClock.elapsedRealtimeNanos();
-            });
-            long startedAt = SystemClock.elapsedRealtime();
-            while (sink.running() && !Thread.currentThread().isInterrupted()) {
-                if (revoked.get()) throw new IOException("系统已结束屏幕共享");
-                drain(packets, sink, 40_000);
-                // A parked, unchanged map may legitimately produce no more frames until it moves.
-                if (lastPictureNs == 0 && SystemClock.elapsedRealtime() - startedAt > 30_000)
-                    throw new IOException("30 秒内未收到首幅共享画面，请检查是否已打开所选的高德地图");
-            }
-        } finally {
-            try { if (display != null) display.release(); }
-            finally { projection.unregisterCallback(events); }
         }
     }
 

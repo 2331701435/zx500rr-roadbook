@@ -192,14 +192,17 @@ final class ConnectionRecord {
             {"已关闭应用", "投屏已停止"}, {"已切换系统用户", "系统用户已切换"}, {"系统已息屏", "系统已息屏"}
     };
 
+    static String withoutChannelPrefix(String reason) {
+        String message = reason == null ? "" : reason;
+        for (String prefix : new String[] {"H264：", "EY：", "watchdog：", "窗口上报："}) {
+            if (message.startsWith(prefix)) return message.substring(prefix.length());
+        }
+        return message;
+    }
+
     static synchronized void wireFailure(Context context, String reason) {
         if (wireStart < 0) return;
-        String message = reason == null ? "" : reason;
-        // Readers prefix failures with their channel name.
-        for (String prefix : new String[] {"H264：", "EY：", "watchdog：", "窗口上报："}) {
-            if (message.startsWith(prefix)) { message = message.substring(prefix.length()); break; }
-        }
-        String label = label(WIRE_END, message);
+        String label = label(WIRE_END, withoutChannelPrefix(reason));
         if (label == null) label = "会话已结束，原因未分类";
         SharedPreferences prefs = context.getSharedPreferences(WIRE_FILE, Context.MODE_PRIVATE);
         prefs.edit().putString("steps", appendStep(prefs, wireStart, label)).putBoolean("done", true).commit();

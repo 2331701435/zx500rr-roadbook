@@ -1,0 +1,103 @@
+{
+  "environment": "Android 15 API 35 isolated SDK emulator, ordinary app UID, actual release APK installed, versionCode 11",
+  "apk": {
+    "file": "ZX500RR-Android-LSPosed-0.7.4.apk",
+    "sha256": "bc22ea6a70f1607c4880ede59f3d4bd916314d9256bdeb10e1634651408abae9"
+  },
+  "entry": "首页 → GPS 测速仪 → 发送车速到仪表. Selected the existing WLAN from the real app UI. Granted precise location while in use through Android. No MediaProjection or root consent requested.",
+  "input": "An emulator-only Android mock GPS provider delivered four Location updates with explicit speed in m/s and speed accuracy 0.4 m/s. The provider started without a last fix. After 15 m/s, updates stopped while provider remained enabled. After 0 m/s, provider was disabled.",
+  "receiver": {
+    "transport": "Two loopback TCP ports viewed from the emulator over wlan0 via its gateway: 11113 control, 11111 H.264. Mock instrument completed OK negotiation, accepted EY time message and sent mirrorControl stop at the end.",
+    "function_06_received": 15,
+    "decoded_h264_frames": 883,
+    "dimensions_px": [
+      800,
+      400
+    ],
+    "seconds": 29.56
+  },
+  "sample_checks": [
+    {
+      "stage": "no_fix",
+      "input_mps": null,
+      "decoded_frame": 45,
+      "visible_speed_kmh": "--",
+      "visible_status": "等待 GPS 定位"
+    },
+    {
+      "stage": "speed_36",
+      "input_mps": 10,
+      "decoded_frame": 107,
+      "visible_speed_kmh": "36",
+      "visible_status": "GPS 已定位"
+    },
+    {
+      "stage": "speed_72",
+      "input_mps": 20,
+      "decoded_frame": 163,
+      "visible_speed_kmh": "72",
+      "visible_status": "GPS 已定位"
+    },
+    {
+      "stage": "locked_speed_54",
+      "input_mps": 15,
+      "decoded_frame": 247,
+      "visible_speed_kmh": "54",
+      "visible_status": "GPS 已定位"
+    },
+    {
+      "stage": "locked_stale",
+      "input_mps": null,
+      "decoded_frame": 787,
+      "visible_speed_kmh": "--",
+      "visible_status": "GPS 读数已过期"
+    },
+    {
+      "stage": "locked_stationary",
+      "input_mps": 0,
+      "decoded_frame": 833,
+      "visible_speed_kmh": "0",
+      "visible_status": "GPS 已定位"
+    },
+    {
+      "stage": "no_provider",
+      "input_mps": null,
+      "decoded_frame": 880,
+      "visible_speed_kmh": "--",
+      "visible_status": "GPS 不可用"
+    }
+  ],
+  "lock_screen": {
+    "action": "Android KEYCODE_SLEEP (223). Subsequently injected 15 m/s while asleep. Remained asleep until after stale, stationary and provider-disabled samples.",
+    "observed_power_state": [
+      "mWakefulness=Asleep"
+    ],
+    "frames_between_54_and_stale": 540
+  },
+  "service": {
+    "running": "RideService isForeground=true, types=0x18; dumpsys media_projection = null. LocationManager reported 4 GPS location deliveries.",
+    "after_remote_stop": "dumpsys activity services dev.zx500rr.test returned (nothing)."
+  },
+  "preview": {
+    "file": "ANDROID_074_SPEED_PREVIEW.png",
+    "source_stage": "speed_72",
+    "sha256": "799d2c97b1494c0d6b44e6642f27c1b8960a7a860f59ad0d3dd08c89aa4246b7"
+  },
+  "scope": "Decoded dashboard frame pixels were visually inspected. This test validates display, unit conversion, source loss, sleep and recovery with synthetic location data. It does not measure real satellite or hardware speed accuracy or physical instrument behavior.",
+  "phone_preview_to_instrument": {
+    "entry": "Homepage → 仅在手机预览 → 发送车速到仪表. Both buttons operated in the installed APK, with the foreground location service already receiving GPS.",
+    "visible_in_phone_preview": "36 km/h · GPS 已定位",
+    "first_sample_kmh": 36,
+    "first_decoded_sample_frame": 6,
+    "updated_kmh": 90,
+    "updated_sample_frame": 51,
+    "decoded_frames": 52,
+    "dimensions_px": [
+      800,
+      400
+    ],
+    "same_gps_registration_before_and_after_attach": true,
+    "android_registration": "10148/dev.zx500rr.test/FFEF90E9 Request[@+1s0ms HIGH_ACCURACY, WorkSource{10148 dev.zx500rr.test}]",
+    "remote_stop": true
+  }
+}

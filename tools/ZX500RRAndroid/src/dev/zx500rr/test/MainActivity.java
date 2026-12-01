@@ -2,6 +2,7 @@ package dev.zx500rr.test;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.app.NotificationManager;
 import android.app.StatusBarManager;
 import android.content.*;
@@ -10,7 +11,6 @@ import android.content.res.ColorStateList;
 import android.graphics.*;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.Icon;
-import android.media.projection.MediaProjectionManager;
 import android.net.Uri;
 import android.os.*;
 import android.provider.Settings;
@@ -22,23 +22,33 @@ import java.util.ArrayList;
 import java.util.function.Supplier;
 
 public final class MainActivity extends Activity {
+    static final String SHOW_LAST_SHARE = "dev.zx500rr.test.SHOW_LAST_SHARE";
+    private static final String TILE_PREFERENCES = "android.service.quicksettings.action.QS_TILE_PREFERENCES";
+    private enum SupportPage { LAST_SHARE, CONNECTION, DEPARTURE }
     private static final int PAPER=0xffeef3f0, INK=0xff122a26, MUTED=0xff445e57, TEAL=0xff006b59;
-    private static final int PICK=20, PERMS=21, SHARE=24, OVERLAY=25;
+    private static final int PICK=20, PERMS=21, OVERLAY=25, LANDSCAPE_OVERLAY=27;
     private final Handler main=new Handler(Looper.getMainLooper());
     private LinearLayout page, runCard, extraTools;
     private TextView routeInfo, linkInfo, activityInfo, totals;
     private Button pick, scan, useJoined, navigate, pattern, rehearsal, hints, peek, stop;
     private TextView hintResult;
-    private Button mirrorStart, mirrorTrial, mirrorPanel, addTile, corner, autoPanel, expandTools;
-    private TextView mirrorInfo, shareHelp, tripInfo;
-    private Switch rootSharing, floatingStop;
-    private Intent pendingMirror;
+    private Button mirrorStart, mirrorTrial, mirrorPanel, mirrorResume, addTile, corner, autoPanel, expandTools;
+    private TextView mirrorInfo, tripInfo;
+    private Switch floatingStop, shareLandscape;
+    private Button useJoined2026;
     private PeerPicker peers;
     private MapControls street;
     private Runnable afterPermissions, whenVisible;
     private Runnable refreshRecordDialog;
+    private AlertDialog supportDialog;
+    private SupportPage supportPage;
+    private boolean supportLaunchHandled;
     private boolean visible, importing, starting;
     private String routeDescription="";
+    private enum Output {
+        GPX, STREET, HINTS, TEST;
+        boolean usesGps() { return this==GPX || this==STREET; }
+    }
     private static long routeEdit;
     static synchronized long beginRouteEdit(){return ++routeEdit;}
     static synchronized boolean currentRouteEdit(long token){return token==routeEdit;}
@@ -59,7 +69,6 @@ public final class MainActivity extends Activity {
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
-        if (state != null) pendingMirror = state.getParcelable("pendingMirror");
         getWindow().setStatusBarColor(PAPER);
         getWindow().setNavigationBarColor(PAPER);
         getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR|View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
@@ -78,7 +87,7 @@ public final class MainActivity extends Activity {
         });
         setContentView(scroll);
         text(page,"500RR 路书",30,INK,true);
-        text(page,"2025 款 ZX500RR 原车仪表",15,MUTED,false);
+        text(page,"骑行导航与仪表投屏",15,MUTED,false);
 
         LinearLayout trip=card(page,"高德摩托导航");
         tripInfo=text(trip,"",15,MUTED,false);
@@ -109,43 +118,52 @@ public final class MainActivity extends Activity {
             ConnectionRecord.begin(this,ConnectionRecord.P2P);
             withPermissions(true,false,peers::scan);
         });
+        useJoined2026=button(group,"2026 款 500RR Wi-Fi（实验）",false,
+                ()->chooseJoinedWifi(JoinedWifi.Profile.ZX2026));
         button(group,"查看连接记录",false,this::showConnectionRecord);
-        LinearLayout mirrorBox=card(page,"投屏与关面板");
-        rootSharing=new Switch(this);
-        rootSharing.setText("使用 root 一键共享整屏");
-        rootSharing.setChecked(directShareEnabled(this));
-        mirrorBox.addView(rootSharing,new LinearLayout.LayoutParams(-1,-2));
-        shareHelp=text(mirrorBox,"",15,MUTED,false);
-        mirrorStart=button(mirrorBox,"发送高德原画面",true,()->requestMirror(false));
+        LinearLayout mirrorBox=card(page,"高德画面投屏");
+        text(mirrorBox,"在高德开始导航后，下拉点「500RR 投屏」。首次投屏请在 Root 管理器中授权。仪表会显示整个手机画面，包括通知。",15,MUTED,false);
+        mirrorStart=button(mirrorBox,"开始 Root 投屏",true,()->requestMirror(false));
+        shareLandscape=new Switch(this);
+        shareLandscape.setText("从本页投屏时固定横屏");
+        mirrorBox.addView(shareLandscape,new LinearLayout.LayoutParams(-1,-2));
+        text(mirrorBox,"固定横屏需要悬浮窗权限。停止共享后恢复手机原方向。",15,MUTED,false);
+        shareLandscape.setOnClickListener(v->chooseOverlayOption(shareLandscape,ShareStopControl.LANDSCAPE_PREFERENCE,LANDSCAPE_OVERLAY));
         mirrorTrial=button(mirrorBox,"无车试关面板 · 15 秒自动恢复",false,()->requestMirror(true));
         addTile=button(mirrorBox,"添加「500RR 投屏」快捷开关",false,this::addQuickTile);
         autoPanel=button(mirrorBox,"",false,this::chooseAutoPanel);
         mirrorInfo=text(mirrorBox,"待首帧就绪，可在本页或通知里关面板。",15,MUTED,false);
+        mirrorResume=button(mirrorBox,"继续共享",true,()->{
+            MirrorRide current=RideService.mirror;
+            if (current!=null) requestResume(RideService.resumeIntent(this,RideService.class,current));
+        });
         mirrorPanel=button(mirrorBox,"8 秒后仅关面板",false,()->startService(new Intent(this,RideService.class).setAction(RideService.PANEL)));
         floatingStop=new Switch(this);
         floatingStop.setText("共享时显示悬浮「结束」按钮");
         mirrorBox.addView(floatingStop,new LinearLayout.LayoutParams(-1,-2));
         corner=button(mirrorBox,"",false,this::chooseCorner);
         text(mirrorBox,"停止键可能出现在仪表画面里，可以选一个避开转向提示的位置。",15,MUTED,false);
-        floatingStop.setOnClickListener(v->chooseFloatingStop());
-        rootSharing.setOnCheckedChangeListener((button,checked)->{
-            getPreferences(0).edit().putBoolean("directScreen",checked).apply();
-            updateShareLabels();
-        });
-        updateShareLabels();
+        floatingStop.setOnClickListener(v->chooseOverlayOption(floatingStop,ShareStopControl.PREFERENCE,OVERLAY));
+        refreshAutoPanel();
         expandTools=button(page,"",false,()->setToolsExpanded(extraTools.getVisibility()!=View.VISIBLE));
         extraTools=new LinearLayout(this);
         extraTools.setOrientation(LinearLayout.VERTICAL);
         page.addView(extraTools);
         setToolsExpanded(state!=null && state.getBoolean("expandedTools"));
-        street=new MapControls(this,card(extraTools,"全屏导航地图"));
+        LinearLayout mapCard=card(extraTools,"路书地图");
+        text(mapCard,"仪表地图会随手机定位更新，支持锁屏使用。可导入 GPX；在线规划采用普通汽车路线，不含摩托车限行。高德中已选的路线仅在共享高德时显示。",15,MUTED,false);
+        street=new MapControls(this,mapCard);
+        button(trip,"锁屏使用路书地图",false,()->{
+            setToolsExpanded(true);
+            mapCard.post(()->mapCard.requestRectangleOnScreen(new Rect(0,0,mapCard.getWidth(),dp(80)),false));
+        });
         LinearLayout maps=card(extraTools,"地图导航提示");
         hintResult=text(maps,"在高德、百度或 Google 地图中开始导航。本页可检查地图向仪表提供的文字提示。",15,MUTED,false);
         peek=button(maps,"检查地图当前提示",false,()->withMapAccess(()->{
             GuideFrame f=MapHints.preview(this);
             hintResult.setText(f.distance+"\n"+f.title+"\n"+f.detail);
         }));
-        hints=button(maps,"发送地图提示到仪表",true,()->withMapAccess(()->requestStart(false,false,true)));
+        hints=button(maps,"发送地图提示到仪表",true,()->withMapAccess(()->requestStart(Output.HINTS,false)));
 
         LinearLayout gpx=card(extraTools,"离线 GPX 路书");
         routeInfo=text(gpx,"",15,MUTED,false);
@@ -153,11 +171,17 @@ public final class MainActivity extends Activity {
             Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*");
             try { startActivityForResult(i,PICK); } catch(ActivityNotFoundException e){message("系统没有可用的文件选择器");}
         });
-        navigate=button(gpx,"开始仪表路书导航",true,()->requestStart(true,false,false));
-        rehearsal=button(gpx,"无车验证熄屏定位",false,()->requestStart(true,true,false));
-        pattern=button(card(extraTools,"仪表测试"),"发送动态测试图",false,()->requestStart(false,false,false));
+        navigate=button(gpx,"开始仪表路书导航",true,()->requestStart(Output.GPX,false));
+        rehearsal=button(gpx,"无车验证熄屏定位",false,()->requestStart(Output.GPX,true));
+        LinearLayout diagnostics=card(extraTools,"仪表测试与诊断");
+        pattern=button(diagnostics,"发送动态测试图",false,()->requestStart(Output.TEST,false));
         routeDescription=getPreferences(0).getString("route","");
         updateState();
+        if (state!=null) {
+            supportLaunchHandled=state.getBoolean("supportLaunchHandled");
+            SupportPage restored=(SupportPage) state.getSerializable("supportPage");
+            if (restored!=null) showSupport(restored);
+        }
     }
     int dp(int n){return Math.round(getResources().getDisplayMetrics().density*n);}
     private LinearLayout card(LinearLayout parent,String title){
@@ -193,10 +217,11 @@ public final class MainActivity extends Activity {
     private void refreshDeparture() {
         tripInfo.setText(DepartureCheck.summary(this));
     }
-    private void chooseJoinedWifi() {
+    private void chooseJoinedWifi() { chooseJoinedWifi(JoinedWifi.Profile.ZX2025); }
+    private void chooseJoinedWifi(JoinedWifi.Profile profile) {
         peers.invalidate();
         ConnectionRecord.begin(this,ConnectionRecord.WIFI);
-        JoinedWifi.choose(this,s->{
+        JoinedWifi.choose(this,profile,s->{
             ConnectionRecord.noteStatus(this,s);
             message(s);
         },this::refreshDeparture);
@@ -226,13 +251,16 @@ public final class MainActivity extends Activity {
                 .setPositiveButton("知道了",null).show();
     }
     private void checkDeparture() {
-        DepartureCheck.show(this,()->{
+        showSupport(SupportPage.DEPARTURE);
+    }
+    private AlertDialog departureDialog() {
+        return DepartureCheck.show(this,()->{
             if (scan.isEnabled()) scan.performClick();
             else Toast.makeText(this,"当前操作结束后可重新选择仪表",Toast.LENGTH_SHORT).show();
         },this::chooseJoinedWifi,()->{
             reveal(floatingStop);
             if (floatingStop.isEnabled() && !floatingStop.isChecked()) floatingStop.performClick();
-        },this::shareNotificationSettings,()->reveal(rootSharing),this::addQuickTile);
+        },this::shareNotificationSettings,this::addQuickTile);
     }
     private void reveal(View target) {
         target.requestRectangleOnScreen(new Rect(0,0,target.getWidth(),target.getHeight()),false);
@@ -254,23 +282,40 @@ public final class MainActivity extends Activity {
         MirrorRide.AutoPanel[] choices=MirrorRide.AutoPanel.values();
         String[] labels=new String[choices.length];
         for (int i=0;i<choices.length;i++) labels[i]=choices[i].label;
-        new android.app.AlertDialog.Builder(this).setTitle("快捷投屏发出首帧后")
+        new android.app.AlertDialog.Builder(this).setTitle("整屏投到仪表、发出首帧后")
                 .setSingleChoiceItems(labels,MirrorRide.AutoPanel.selected(this).ordinal(),(dialog,index)->{
                     choices[index].save(this);
-                    updateShareLabels();
-                    InstrumentTileService.refresh(this);
+                    refreshAutoPanel();
                     dialog.dismiss();
                 }).setNegativeButton("取消",null).show();
     }
     private void showLastShare() {
-        showRecord("上次投屏",()->LastShare.summary(this),"完成一次高德投屏或无车试关后，这里会显示帧数、时长和结束原因。");
+        showSupport(SupportPage.LAST_SHARE);
     }
     private void showConnectionRecord() {
-        showRecord("连接记录",()->ConnectionRecord.summary(this),"在车旁选择仪表 Wi-Fi 或查找仪表后，这里会保留最近一次连接步骤。");
+        showSupport(SupportPage.CONNECTION);
     }
-    private void showRecord(String title,Supplier<String> readRecord,String empty) {
-        android.app.AlertDialog dialog=new android.app.AlertDialog.Builder(this).setTitle(title)
+    private void showSupport(SupportPage target) {
+        if (supportDialog!=null && supportDialog.isShowing()) {
+            if (target==supportPage) return;
+            supportDialog.dismiss();
+        }
+        refreshRecordDialog=null;
+        AlertDialog dialog;
+        if (target==SupportPage.DEPARTURE) dialog=departureDialog();
+        else if (target==SupportPage.LAST_SHARE)
+            dialog=showRecord("上次投屏",()->LastShare.summary(this),"完成一次高德投屏后，这里会显示帧数、时长和结束原因。");
+        else dialog=showRecord("连接记录",()->ConnectionRecord.summary(this),"选择仪表 Wi-Fi 或查找仪表后，这里会显示连接步骤。");
+        supportPage=target;
+        supportDialog=dialog;
+        dialog.setOnDismissListener(d->{
+            if (supportDialog==dialog) { supportDialog=null; supportPage=null; refreshRecordDialog=null; }
+        });
+    }
+    private AlertDialog showRecord(String title,Supplier<String> readRecord,String empty) {
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle(title)
                 .setMessage(empty).setPositiveButton("关闭",null)
+                .setNegativeButton("出发检查",(d,w)->checkDeparture())
                 .setNeutralButton("复制摘要",(d,w)->{
                     String latest=readRecord.get();
                     if(latest==null) return;
@@ -285,26 +330,22 @@ public final class MainActivity extends Activity {
             dialog.getButton(DialogInterface.BUTTON_NEUTRAL).setEnabled(latest!=null);
         };
         refreshRecordDialog=refreshText;
-        dialog.setOnDismissListener(d->{if(refreshRecordDialog==refreshText) refreshRecordDialog=null;});
         refreshText.run();
+        return dialog;
     }
-    private void chooseFloatingStop() {
-        if (!floatingStop.isChecked() || Settings.canDrawOverlays(this)) {
-            getPreferences(0).edit().putBoolean(ShareStopControl.PREFERENCE,floatingStop.isChecked()).apply();
+    private void chooseOverlayOption(Switch option,String preference,int request) {
+        if (!option.isChecked() || Settings.canDrawOverlays(this)) {
+            getPreferences(0).edit().putBoolean(preference,option.isChecked()).apply();
             return;
         }
-        floatingStop.setChecked(false);
+        if (request==LANDSCAPE_OVERLAY) getPreferences(0).edit().putBoolean(preference,true).apply();
+        else option.setChecked(false);
         try {
             startActivityForResult(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                    Uri.parse("package:"+getPackageName())),OVERLAY);
+                    Uri.parse("package:"+getPackageName())),request);
         } catch (ActivityNotFoundException e) {
             message("请在系统设置允许「500RR 路书」显示悬浮窗，再打开此选项");
         }
-    }
-    static boolean directShareEnabled(Context context) {
-        // Same preferences as MainActivity.getPreferences(), including existing 0.4.0 installs.
-        return context.getSharedPreferences(MainActivity.class.getSimpleName(),MODE_PRIVATE)
-                .getBoolean("directScreen",true);
     }
     private void addQuickTile() {
         if (Build.VERSION.SDK_INT < 33) {
@@ -327,33 +368,30 @@ public final class MainActivity extends Activity {
             Toast.makeText(this,"请展开快捷设置，点「编辑」添加「500RR 投屏」",Toast.LENGTH_LONG).show();
         }
     }
-    private void updateShareLabels() {
-        boolean root=rootSharing.isChecked();
-        mirrorStart.setText(root ? "一键共享到仪表" : "发送高德原画面");
-        autoPanel.setText("快捷投屏 · "+MirrorRide.AutoPanel.selected(this).label);
-        shareHelp.setText(root
-                ? "共享整个手机画面，包括通知。在高德开始导航后，下拉点「500RR 投屏」。"
-                : "用系统选择器共享画面。可选单应用时，选择最近任务中正在导航的那张高德地图。");
+    private void refreshAutoPanel() {
+        autoPanel.setText("从本页整屏投屏 · "+MirrorRide.AutoPanel.selected(this).label);
     }
     private void updateState(){
         boolean working=RideService.active;
         boolean editable=!importing && !starting && !street.busy();
         boolean idle=!working && editable;
         mirrorStart.setEnabled(idle); mirrorTrial.setEnabled(idle);
-        rootSharing.setEnabled(idle);
-        floatingStop.setEnabled(idle && rootSharing.isChecked());
-        corner.setEnabled(idle && rootSharing.isChecked());
-        autoPanel.setEnabled(idle && rootSharing.isChecked());
-        addTile.setEnabled(idle && rootSharing.isChecked());
+        shareLandscape.setEnabled(idle);
+        floatingStop.setEnabled(idle);
+        corner.setEnabled(idle);
+        autoPanel.setEnabled(idle);
+        addTile.setEnabled(idle);
         MirrorRide mirror=RideService.mirror;
+        mirrorResume.setVisibility(mirror!=null && mirror.pausedForLock() ? View.VISIBLE : View.GONE);
         mirrorPanel.setEnabled(mirror != null && mirror.mayToggle());
         mirrorPanel.setText(mirror == null || mirror.phase() == MirrorRide.Panel.LIT ? "8 秒后仅关面板" : "取消关屏 / 恢复面板");
-        mirrorInfo.setText(mirror != null ? mirror.panelStatus() : RideService.lastMirror ? RideService.status :
-                "请展开运行通知关面板，实体电源键用于结束或恢复。");
+        mirrorInfo.setText(mirror != null ? mirror.panelStatus() :
+                "磁贴投屏发送首帧并确认横屏后，倒计时 5 秒关闭手机面板。此时手机保持解锁，真正锁屏会暂停地图。");
         boolean hasRoute=RideService.routeFile(this).isFile();
         routeInfo.setText(importing?"正在读取路线…":hasRoute?(routeDescription.isEmpty()?"路书已导入":routeDescription):"选择一条 GPX 轨迹或路线，沿线显示位置、方向和剩余距离。");
         scan.setEnabled(idle || (editable && RideService.phoneMapPreview));
         useJoined.setEnabled(scan.isEnabled());
+        useJoined2026.setEnabled(scan.isEnabled());
         pick.setEnabled(idle || (editable && RideService.phoneMapPreview));
         street.observe(idle,editable);
         navigate.setEnabled(idle&&hasRoute);rehearsal.setEnabled(idle);pattern.setEnabled(idle);
@@ -402,7 +440,10 @@ public final class MainActivity extends Activity {
         for(int i=0;i<perms.length;i++){
             if(!perms[i].equals(Manifest.permission.POST_NOTIFICATIONS) && results[i]!=PackageManager.PERMISSION_GRANTED){
                 ConnectionRecord.noteStatus(this,ConnectionRecord.PERMISSION);
-                message("请在系统设置允许所需权限。导航需要精确位置，查找仪表需要附近设备权限。");return;
+                String permissionHint="请在系统设置允许所需权限。测速和导航需要精确位置，查找仪表需要附近设备权限。";
+                message(permissionHint);
+                Toast.makeText(this,permissionHint,Toast.LENGTH_LONG).show();
+                return;
             }
         }
         if(visible) pending.run(); else whenVisible=pending;
@@ -416,22 +457,23 @@ public final class MainActivity extends Activity {
                     catch(ActivityNotFoundException e){hintResult.setText("请在系统设置中查找「通知使用权」，允许 500RR 地图导航提示");}
                 }).setNegativeButton("取消",null).show();
     }
-    private void requestStart(boolean nav,boolean phone,boolean map){
-        requestStart(nav,phone,map,false);
-    }
-    void startStreet(boolean phone){requestStart(true,phone,false,true);}
+    void startStreet(boolean phone){requestStart(Output.STREET,phone);}
     private void requestMirror(boolean trial) {
-        boolean direct=rootSharing.isChecked();
+        if (starting || RideService.active) return;
+        if (shareLandscape.isChecked() && !Settings.canDrawOverlays(this)) {
+            chooseOverlayOption(shareLandscape,ShareStopControl.LANDSCAPE_PREFERENCE,LANDSCAPE_OVERLAY);
+            return;
+        }
         withPermissions(!trial && !JoinedWifi.selected(this),false,()->{
-            if (direct && !RideService.shareNoticeVisible(this)) {
+            if (!RideService.shareNoticeVisible(this)) {
                 openShareNotificationSettings();
                 return;
             }
-            if (trial) { askToShare(null,direct); return; }
+            if (trial) { startMirror(null); return; }
             starting=true;
             message("正在核对 500RR 仪表连接…");
             updateState();
-            currentRoute(route->askToShare(route,direct));
+            currentRoute(this::startMirror);
         });
     }
     private void openShareNotificationSettings() {
@@ -447,7 +489,39 @@ public final class MainActivity extends Activity {
         if (channel) settings.putExtra(Settings.EXTRA_CHANNEL_ID,RideService.CHANNEL);
         try {startActivity(settings);} catch(ActivityNotFoundException | SecurityException e){message("请在系统设置中打开本应用的通知");}
     }
-    private void askToShare(PeerPicker.RouteInfo route,boolean direct) {
+    private void requestResume(Intent request) {
+        if (!RideService.matchesPause(request)) return;
+        if (getSystemService(android.app.KeyguardManager.class).isKeyguardLocked()
+                || !getSystemService(PowerManager.class).isInteractive()) {
+            message("请先解锁手机，再点继续共享");
+            return;
+        }
+        try { startService(request); }
+        catch (RuntimeException failure) { message("系统未能继续共享，请返回路书再点一次"); }
+    }
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        supportLaunchHandled=false;
+        if (visible) main.post(this::handleLaunchAction);
+    }
+    @Override protected void onPostResume() {
+        super.onPostResume();
+        handleLaunchAction();
+    }
+    private void handleLaunchAction() {
+        Intent launch=getIntent();
+        if (launch==null || !visible) return;
+        String action=launch.getAction();
+        if (SHOW_LAST_SHARE.equals(action) || TILE_PREFERENCES.equals(action)) {
+            setIntent(new Intent(this,MainActivity.class));
+            if (supportLaunchHandled) return;
+            supportLaunchHandled=true;
+            if (SHOW_LAST_SHARE.equals(action)) showLastShare();
+            else checkDeparture();
+        }
+    }
+    private void startMirror(PeerPicker.RouteInfo route) {
         starting=false;
         if (!visible || RideService.active) return;
         Intent start=new Intent(this,RideService.class).putExtra("mirror",true).putExtra("phone",route == null);
@@ -458,60 +532,58 @@ public final class MainActivity extends Activity {
             start.putExtra("peer",route.host.getAddress()).putExtra("local",route.local.getAddress());
             if(route.network!=null) start.putExtra("network",route.network);
         }
-        if (direct) {
-            start.putExtra("rootCapture",true);
-            startSharedRide(start,false);
-            return;
-        }
-        MediaProjectionManager manager=getSystemService(MediaProjectionManager.class);
-        pendingMirror=start;
-        try { startActivityForResult(manager.createScreenCaptureIntent(),SHARE); }
-        catch (RuntimeException e) { pendingMirror=null; message("无法打开系统屏幕共享 · "+e.getMessage()); }
+        try {
+            startForegroundService(start);
+            message("正在启动整屏共享，首次使用请留意 Root 管理器授权");
+        } catch (RuntimeException e) { message("无法启动投屏 · "+e.getMessage()); }
     }
-    private void requestStart(boolean nav,boolean phone,boolean map,boolean streets){
-        if(nav && !phone && !streets && !RideService.routeFile(this).isFile()){message("请先选择 GPX 路书");return;}
-        withPermissions(!phone && !JoinedWifi.selected(this),nav,()->{
-            if(phone){launch(nav,true,false,streets,null);return;}
+    private void requestStart(Output mode,boolean phone){
+        if(mode==Output.GPX && !phone && !RideService.routeFile(this).isFile()){message("请先选择 GPX 路书");return;}
+        long previewId=!phone && mode==Output.STREET && RideService.phoneMapPreview ? RideService.previewId : 0;
+        withPermissions(!phone && !JoinedWifi.selected(this),mode.usesGps(),()->{
+            if(phone){launch(mode,true,null,0);return;}
             message("正在核对所选仪表网络及本地接口…");
             starting=true;
             updateState();
-            currentRoute(info->launch(nav,false,map,streets,info));
+            currentRoute(info->launch(mode,false,info,previewId));
         });
     }
-    private void launch(boolean nav,boolean phone,boolean map,boolean streets,PeerPicker.RouteInfo route) {
+    private void launch(Output mode,boolean phone,PeerPicker.RouteInfo route,long previewId) {
         starting=false;
-        boolean attach=RideService.phoneMapPreview && streets && !phone;
+        boolean streets=mode==Output.STREET;
+        boolean map=mode==Output.HINTS;
+        boolean attach=previewId!=0;
+        if (attach && previewId!=RideService.previewId) return;
         if(!visible || (RideService.active && !attach)) return;
         DisplayMetrics m=new DisplayMetrics();
         getWindowManager().getDefaultDisplay().getRealMetrics(m);
         Intent start=new Intent(this,RideService.class)
-                .putExtra("nav",nav).putExtra("phone",phone).putExtra("mapHints",map).putExtra("width",m.widthPixels).putExtra("height",m.heightPixels)
-                .putExtra("streets",streets).putExtra("offline",street.offline()).putExtra("zoom",street.zoom());
-        if(attach)start.setAction(RideService.ATTACH);
+                .putExtra("nav",mode.usesGps()).putExtra("phone",phone).putExtra("mapHints",map)
+                .putExtra("width",m.widthPixels).putExtra("height",m.heightPixels)
+                .putExtra("streets",streets);
+        if (streets) start.putExtra("offline",street.offline()).putExtra("zoom",street.zoom());
+        if(attach)start.setAction(RideService.ATTACH).putExtra("previewId",previewId);
         if(route!=null){
             start.putExtra("peer",route.host.getAddress()).putExtra("local",route.local.getAddress());
             if(route.network!=null) start.putExtra("network",route.network);
             linkInfo.setText("已选择仪表 · "+route.host.getHostAddress());
         }
-        try {startForegroundService(start);getPreferences(0).edit().putBoolean("mapSession",map).putBoolean("wasStreet",streets).apply();}
+        try {
+            if (attach) startService(start); else startForegroundService(start);
+            getPreferences(0).edit().putBoolean("mapSession",map).putBoolean("wasStreet",streets).apply();
+        }
         catch(RuntimeException e){message("启动失败 · "+e.getMessage());}
     }
     @Override protected void onActivityResult(int req,int result,Intent data){
         super.onActivityResult(req,result,data);
-        if (req==OVERLAY) {
+        if (req==OVERLAY || req==LANDSCAPE_OVERLAY) {
             boolean allowed=Settings.canDrawOverlays(this);
-            getPreferences(0).edit().putBoolean(ShareStopControl.PREFERENCE,allowed).apply();
-            floatingStop.setChecked(allowed);
-            if (!allowed) message("未开启悬浮按钮，仍可从运行通知停止共享");
-            return;
-        }
-        if (req==SHARE) {
-            Intent start=pendingMirror;
-            pendingMirror=null;
-            if (result!=RESULT_OK || data==null || start==null) { message("屏幕共享未开始，可重新选择高德地图"); return; }
-            start.putExtra("projectionGrant",data);
-            // Selecting one app can return this result with AMap already in the foreground.
-            startSharedRide(start,true);
+            boolean landscape=req==LANDSCAPE_OVERLAY;
+            if (!landscape) {
+                getPreferences(0).edit().putBoolean(ShareStopControl.PREFERENCE,allowed).apply();
+                floatingStop.setChecked(allowed);
+            }
+            if (!allowed) message(landscape?"固定横屏需要悬浮窗权限，也可以关闭固定横屏以跟随手机":"未开启悬浮按钮，仍可从运行通知停止共享");
             return;
         }
         if((req!=PICK && req!=MapControls.PICK_ATLAS) || result!=RESULT_OK || data==null || data.getData()==null) return;
@@ -521,19 +593,6 @@ public final class MainActivity extends Activity {
         importing=true;updateState();
         long token=beginRouteEdit();
         new Thread(()->importRoute(uri,token),"GPX-import").start();
-    }
-    private void startSharedRide(Intent start, boolean mayRetry) {
-        if (RideService.active) return;
-        try {
-            startForegroundService(start);
-            message(start.getBooleanExtra("rootCapture",false) ? "正在启动整屏共享，首次使用请留意 root 管理器授权" :
-                    "屏幕共享已授权，可从最近任务返回高德导航");
-        } catch (IllegalStateException e) {
-            if (mayRetry && !visible) {
-                message("系统要求先打开本应用一次以启动投屏");
-                whenVisible=()->startSharedRide(start,false);
-            } else message("启动原画面投屏失败 · "+e.getMessage());
-        } catch (RuntimeException e) { message("启动原画面投屏失败 · "+e.getMessage()); }
     }
     private void importRoute(Uri uri,long token){
         File tmp=null;
@@ -562,16 +621,15 @@ public final class MainActivity extends Activity {
     @Override protected void onSaveInstanceState(Bundle state) {
         super.onSaveInstanceState(state);
         state.putBoolean("expandedTools",extraTools.getVisibility()==View.VISIBLE);
-        if (pendingMirror!=null) state.putParcelable("pendingMirror",pendingMirror);
+        state.putBoolean("supportLaunchHandled",supportLaunchHandled);
+        if (supportDialog!=null && supportDialog.isShowing()) state.putSerializable("supportPage",supportPage);
     }
     @Override protected void onResume(){super.onResume();visible=true;starting=false;
         peers.resume();
-        boolean showStop=getPreferences(0).getBoolean(ShareStopControl.PREFERENCE,false);
-        if (showStop && !Settings.canDrawOverlays(this)) {
-            showStop=false;
-            getPreferences(0).edit().remove(ShareStopControl.PREFERENCE).apply();
-        }
-        floatingStop.setChecked(showStop);
+        if (!Settings.canDrawOverlays(this)) getPreferences(0).edit()
+                .remove(ShareStopControl.PREFERENCE).apply();
+        floatingStop.setChecked(getPreferences(0).getBoolean(ShareStopControl.PREFERENCE,false));
+        shareLandscape.setChecked(getPreferences(0).getBoolean(ShareStopControl.LANDSCAPE_PREFERENCE,false));
         refreshDeparture();
         refreshCorner();
         routeDescription=getPreferences(0).getString("route","");
@@ -580,6 +638,7 @@ public final class MainActivity extends Activity {
     }
     @Override protected void onPause(){visible=false;peers.pause();main.removeCallbacks(refresh);super.onPause();}
     @Override protected void onDestroy(){
+        if (supportDialog!=null) supportDialog.dismiss();
         peers.dispose();
         ConnectionRecord.closeSelection(this);
         refreshRecordDialog=null;

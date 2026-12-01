@@ -1,0 +1,190 @@
+{
+  "version": "0.7.5",
+  "installed_apk_sha256": "e12c9942b59905659664b066eca6ee0a0b5a53bc04a9eb54342f68f208a9e033",
+  "environment": "Android 15 (API 35) SDK phone emulator; Android SystemUI tile; separate resizable test map with colored screen edges, center circle and moving marker.",
+  "no_orientation_lock": [
+    {
+      "sensor_acceleration_m_s2": [
+        9.8,
+        0,
+        0
+      ],
+      "foreground_test_app_size": [
+        1280,
+        720
+      ],
+      "orientation_request": "SCREEN_ORIENTATION_UNSPECIFIED",
+      "orientation_source": "foreground map"
+    },
+    {
+      "sensor_acceleration_m_s2": [
+        0,
+        9.8,
+        0
+      ],
+      "foreground_test_app_size": [
+        720,
+        1280
+      ],
+      "orientation_request": "SCREEN_ORIENTATION_UNSPECIFIED",
+      "orientation_source": "foreground map"
+    }
+  ],
+  "tile_fixed_landscape": [
+    {
+      "sensor_acceleration_m_s2": [
+        9.8,
+        0,
+        0
+      ],
+      "foreground_test_app_size": [
+        1280,
+        720
+      ],
+      "orientation_request": "SCREEN_ORIENTATION_LANDSCAPE",
+      "orientation_source": "roadbook orientation overlay"
+    },
+    {
+      "sensor_acceleration_m_s2": [
+        0,
+        9.8,
+        0
+      ],
+      "foreground_test_app_size": [
+        1280,
+        720
+      ],
+      "orientation_request": "SCREEN_ORIENTATION_LANDSCAPE",
+      "orientation_source": "roadbook orientation overlay"
+    }
+  ],
+  "after_tile_stop": {
+    "sensor_acceleration_m_s2": [
+      0,
+      9.8,
+      0
+    ],
+    "foreground_test_app_size": [
+      720,
+      1280
+    ],
+    "orientation_request": "SCREEN_ORIENTATION_UNSPECIFIED",
+    "orientation_source": "foreground map"
+  },
+  "same_foreground_map_task_before_after": true,
+  "local_h264": {
+    "source": "A separate AOSP screenrecord of the actual display during the tile session, with the same 800x400 size as the root sender; local file, not received over the instrument protocol.",
+    "seconds": 5,
+    "dimensions": [
+      800,
+      400
+    ],
+    "decoded_frames": 45,
+    "marker_bounds_xyxy_first_middle_last": [
+      {
+        "red": [
+          44,
+          0,
+          754,
+          47
+        ],
+        "blue": [
+          44,
+          352,
+          754,
+          399
+        ],
+        "yellow": [
+          44,
+          100,
+          114,
+          299
+        ],
+        "magenta": [
+          684,
+          100,
+          754,
+          299
+        ],
+        "white": [
+          356,
+          156,
+          443,
+          243
+        ]
+      },
+      {
+        "red": [
+          44,
+          0,
+          754,
+          47
+        ],
+        "blue": [
+          44,
+          352,
+          754,
+          399
+        ],
+        "yellow": [
+          44,
+          100,
+          114,
+          299
+        ],
+        "magenta": [
+          684,
+          100,
+          754,
+          299
+        ],
+        "white": [
+          356,
+          156,
+          443,
+          243
+        ]
+      },
+      {
+        "red": [
+          44,
+          0,
+          754,
+          47
+        ],
+        "blue": [
+          44,
+          352,
+          754,
+          399
+        ],
+        "yellow": [
+          44,
+          100,
+          114,
+          299
+        ],
+        "magenta": [
+          684,
+          100,
+          754,
+          299
+        ],
+        "white": [
+          356,
+          156,
+          443,
+          243
+        ]
+      }
+    ]
+  },
+  "system_ui": {
+    "first_use": "SystemUI tile asked for a fixed-landscape or follow-phone choice when the preference was absent.",
+    "missing_overlay_permission": "Saved fixed with permission denied showed authorize, change to follow phone, and cancel options. Backing out of Android settings without granting permission returned to the prompt.",
+    "follow_phone": "Choosing follow phone saved false and returned to the external map. The next tile tap started a new instrument lookup without asking again.",
+    "long_press": "Long press in Quick Settings opened the roadbook direction selector. Following selection, the tile subtitle showed follow-phone plus the panel timer.",
+    "external_start": "Android shell UID 2000 was denied when directly starting the non-exported tile dispatcher."
+  },
+  "scope": "Sensor rotation and Android display behavior, including local H.264 framing, were observed on the SDK emulator. The peer lookup was active during the physical-orientation simulation. No real AMap, ColorOS, GPS route, packet delivery to the 500RR or cluster display was exercised here."
+}

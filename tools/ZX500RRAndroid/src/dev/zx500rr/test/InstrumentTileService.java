@@ -43,8 +43,12 @@ public final class InstrumentTileService extends TileService {
         if (tile == null) return;
         boolean ours = RideService.tileSession;
         boolean other = !ours && RideService.active;
-        String hint = ours ? (RideService.frames > 0 ? "投屏中 · 点按停止" : "连接中 · 点按取消")
-                : other ? "其他仪表会话运行中" : MirrorRide.AutoPanel.selected(this).label;
+        String hint;
+        if (ours) {
+            MirrorRide mirror = RideService.mirror;
+            if (mirror != null && mirror.pausedForLock()) hint = "地图已暂停 · 点按停止";
+            else hint = RideService.frames > 0 ? "投屏中 · 点按停止" : "连接中 · 点按取消";
+        } else hint = other ? "其他仪表会话运行中" : "锁定横屏 · 5 秒后关面板";
         String label = getString(R.string.instrument_tile_label);
         tile.setLabel(label);
         tile.setContentDescription(label + "，" + hint);
