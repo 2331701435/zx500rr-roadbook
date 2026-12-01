@@ -1,10 +1,12 @@
 # 500RR 路书
 
-## Android 0.7.6 源码
+## Android 0.7.6
 
 将安卓手机上的高德摩托导航画面共享到 2025 款 ZX500RR 原车仪表。支持系统屏幕共享，以及已授权 root 手机的快捷投屏与关闭物理面板。APK 同时包含 LSPosed 模块。
 
-[下载上一版 Android 0.7.5 测试 APK](https://github.com/2331701435/zx500rr-roadbook/releases/download/v0.7.5/ZX500RR-Android-LSPosed-0.7.5.apk) · [源码和测试](tools/ZX500RRAndroid)
+[下载 Android 0.7.6 测试 APK](results/ZX500RR-Android-LSPosed-0.7.6.apk) · [下载上一版 Android 0.7.5 测试 APK](https://github.com/2331701435/zx500rr-roadbook/releases/download/v0.7.5/ZX500RR-Android-LSPosed-0.7.5.apk) · [源码和测试](tools/ZX500RRAndroid)
+
+新版包名为 `dev.zx500rr.test`，版本代码为 13。SHA-256：`1442d02d156c6fad8415fc918450a892bb236d7150ba98aa2bbfe2fb1baf4177`。本次更换了测试签名，不能直接覆盖安装 0.7.5。卸载旧版会清除应用内设置和连接记录，请先记录需要保留的信息。
 
 上一版安装包 SHA-256 为 `e12c9942b59905659664b066eca6ee0a0b5a53bc04a9eb54342f68f208a9e033`。包名为 `dev.zx500rr.test`，版本代码为 12。
 
