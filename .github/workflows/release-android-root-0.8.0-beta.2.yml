@@ -1,0 +1,61 @@
+name: Publish Android 0.8.0-beta.2 test APK
+on:
+  push:
+    branches: [release/android-root-0.8.0-beta.2]
+    paths: [.github/workflows/release-android-root-0.8.0-beta.2.yml]
+permissions:
+  contents: write
+concurrency: publish-500rr-android-v0.8.0-beta.2
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE: e350ce3e2da1526b2b82d765e52e0c6022514eac
+      ASSET: ZX500RR-Roadbook-Root-0.8.0-beta.2.apk
+      SHA256: db58cea4a24626abfb8f96871cf89d9556f9bbe5e6a7a8bc59fc0d7734c80d70
+      TAG: v0.8.0-beta.2
+    steps:
+      - name: Upload, verify and publish the signed APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          repo=$(gh api repositories/1474515541 --jq 'select(.id == 1474515541 and .full_name == "2331701435/zx500rr-roadbook") | .full_name')
+          test -n "$repo"
+          gh api "repos/$repo/contents/results/$ASSET?ref=$SOURCE" --jq .content | base64 --decode > "$ASSET"
+          echo "$SHA256  $ASSET" | sha256sum --check
+          cat > notes.md <<'NOTES'
+          面向 2025 款张雪 500RR 原车仪表和已 Root 的安卓手机。下载下方 APK 安装。包名 `dev.zx500rr.test`，版本代码 16。
+
+          在高德选好摩托车路线、开始导航后，下拉点「500RR 投屏」。首次使用请允许路书显示运行通知并在 Root 管理器中授权。确认首帧已发出、手机已横屏且仪表仍连接后，倒计时 5 秒只关闭手机面板，手机保持解锁。再次点磁贴停止投屏。真正锁屏会暂停地图，解锁后点「继续共享」。可以先在家用「无车试关面板」测试恢复。
+
+          本 APK 可覆盖此前在同一构建机签名的 0.7.7、0.8.0-beta.1。GitHub Release v0.7.6 使用不同签名，Android 会拒绝覆盖安装；卸载会删除路书设置及连接记录。
+
+          已通过 64 项 Android 15 框架回归、7 项 Android 12 地图回归和 9 个独立测试程序。这一版仍待真实高德与原车仪表的长时导航验证。
+          NOTES
+          printf '\nAPK SHA-256: `%s`\n' "$SHA256" >> notes.md
+          if ! gh release view "$TAG" --repo "$repo" --json tagName >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$repo" --draft --prerelease --target "$SOURCE" \
+              --title '500RR 路书 0.8.0-beta.2 · Root 车友测试版' --notes-file notes.md
+          fi
+          info=$(gh release view "$TAG" --repo "$repo" --json databaseId,isDraft,assets,targetCommitish)
+          test "$(jq -r .targetCommitish <<< "$info")" = "$SOURCE"
+          if ! jq -e --arg name "$ASSET" '.assets | any(.name == $name)' <<< "$info" >/dev/null; then
+            test "$(jq -r .isDraft <<< "$info")" = true
+            gh release upload "$TAG" "$ASSET" --repo "$repo"
+          fi
+          id=$(jq -r .databaseId <<< "$info")
+          asset_id=$(gh api "repos/$repo/releases/$id/assets" \
+            --jq '.[] | select(.name == "ZX500RR-Roadbook-Root-0.8.0-beta.2.apk" and .state == "uploaded") | .id')
+          test -n "$asset_id"
+          curl --fail --silent --show-error --location -H "Authorization: Bearer $GH_TOKEN" \
+            -H 'Accept: application/octet-stream' "https://api.github.com/repos/$repo/releases/assets/$asset_id" \
+            --output verified.apk
+          echo "$SHA256  verified.apk" | sha256sum --check
+          if test "$(jq -r .isDraft <<< "$info")" = true; then
+            gh release edit "$TAG" --repo "$repo" --draft=false
+          fi
+          test "$(gh api "repos/$repo/git/ref/tags/$TAG" --jq .object.sha)" = "$SOURCE"
+          gh release view "$TAG" --repo "$repo" --json url,isDraft,isPrerelease
