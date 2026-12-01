@@ -1,0 +1,57 @@
+name: Publish Android 0.7.6 test APK
+on:
+  push:
+    branches: [release/android-0.7.6]
+    paths: [.github/workflows/release-android-0.7.6.yml]
+permissions:
+  contents: write
+concurrency: publish-500rr-android-v0.7.6
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE: a2c131176fd0921189a409e49599de0e999ea9ae
+      ASSET: ZX500RR-Android-LSPosed-0.7.6.apk
+      SHA256: 1442d02d156c6fad8415fc918450a892bb236d7150ba98aa2bbfe2fb1baf4177
+      TAG: v0.7.6
+    steps:
+      - name: Publish the verified 0.7.6 APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          repo=$(gh api repositories/1474515541 --jq 'select(.private == true and .full_name == "2331701435/zx500rr-roadbook") | .full_name')
+          test -n "$repo"
+          gh api "repos/$repo/contents/results/$ASSET?ref=$SOURCE" --jq .content | base64 --decode > "$ASSET"
+          echo "$SHA256  $ASSET" | sha256sum --check
+          cat > notes.md <<'NOTES'
+          适用于 2025 款 ZX500RR 的停车测试版。点「500RR 投屏」直接开始；确认横屏且已发出首帧后等 5 秒关闭手机物理面板。投屏期间锁定横屏，结束后恢复原旋转模式。
+
+          这个 APK 使用新的测试签名，不能覆盖 0.7.5。卸载旧版会清除应用内设置和连接记录，请先记录需要保留的信息。
+
+          已通过构建和旋转逻辑测试，真实手机和仪表待验证。
+          NOTES
+          printf '\nAPK SHA-256: `%s`\n' "$SHA256" >> notes.md
+          if ! gh release view "$TAG" --repo "$repo" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$repo" --draft --prerelease --target "$SOURCE" \
+              --title '500RR 路书 0.7.6 · Android 测试版' --notes-file notes.md
+          fi
+          info=$(gh release view "$TAG" --repo "$repo" --json databaseId,isDraft,assets,targetCommitish)
+          test "$(jq -r .targetCommitish <<< "$info")" = "$SOURCE"
+          if ! jq -e --arg name "$ASSET" '.assets | any(.name == $name)' <<< "$info" >/dev/null; then
+            test "$(jq -r .isDraft <<< "$info")" = true
+            gh release upload "$TAG" "$ASSET" --repo "$repo"
+          fi
+          id=$(jq -r .databaseId <<< "$info")
+          asset_id=$(gh api "repos/$repo/releases/$id/assets" --jq ".[] | select(.name == \"$ASSET\" and .state == \"uploaded\") | .id")
+          test -n "$asset_id"
+          curl --fail --silent --show-error --location -H "Authorization: Bearer $GH_TOKEN" \
+            -H 'Accept: application/octet-stream' "https://api.github.com/repos/$repo/releases/assets/$asset_id" \
+            --output verified.apk
+          echo "$SHA256  verified.apk" | sha256sum --check
+          if test "$(jq -r .isDraft <<< "$info")" = true; then
+            gh release edit "$TAG" --repo "$repo" --draft=false
+          fi
+          test "$(gh api "repos/$repo/git/ref/tags/$TAG" --jq .object.sha)" = "$SOURCE"
