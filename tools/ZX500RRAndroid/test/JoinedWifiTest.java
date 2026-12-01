@@ -163,4 +163,33 @@ public class JoinedWifiTest {
         open();
         assertEquals(JoinedWifi.NO_ROUTE, status.get(status.size()-1));
     }
+
+    @Test public void explicitlySelected2026CanUseItsOwnNoGatewayRoute() throws Exception {
+        link = properties("wlan0", "192.168.21.55/24");
+        JoinedWifi.Links normal = new JoinedWifi.Links();
+        normal.network(network, caps, link);
+        assertTrue(normal.candidates.isEmpty());
+        JoinedWifi.choose(activity, JoinedWifi.Profile.ZX2026, status::add, () -> {});
+        AlertDialog dialog = ShadowAlertDialog.getLatestAlertDialog();
+        assertTrue(message(dialog).contains("2026 款实验仪表地址 192.168.21.1"));
+        assertFalse(JoinedWifi.selected(activity));
+        confirm(dialog);
+        assertEquals("192.168.21.1", JoinedWifi.resolve(activity).host.getHostAddress());
+        link = properties("wlan0", "192.168.13.21/24");
+        assertFalse(JoinedWifi.available(activity));
+    }
+
+    @Test public void experimentalProfileDoesNotUseAnUnrelatedGateway() throws Exception {
+        link = properties("wlan0", "10.23.45.17/24");
+        link.addRoute(route("0.0.0.0/0", "10.23.45.1"));
+        JoinedWifi.Links normal = new JoinedWifi.Links();
+        normal.network(network, caps, link);
+        assertEquals(1, normal.candidates.size());
+        JoinedWifi.Links experimental = new JoinedWifi.Links(JoinedWifi.Profile.ZX2026);
+        experimental.network(network, caps, link);
+        assertTrue(experimental.candidates.isEmpty());
+        experimental.p2p("p2p0", 7, InetAddress.getByName("192.168.21.70"), 24);
+        assertEquals(1, experimental.candidates.size());
+        assertEquals("192.168.21.1", experimental.candidates.get(0).endpoint.host.getHostAddress());
+    }
 }

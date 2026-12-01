@@ -32,8 +32,7 @@ public final class MainActivity extends Activity {
     private Button mirrorStart, mirrorTrial, mirrorPanel, mirrorResume, addTile, corner, autoPanel, expandTools;
     private TextView mirrorInfo, shareHelp, tripInfo;
     private Switch rootSharing, floatingStop, shareLandscape;
-    private Button speedSend, speedPreview;
-    private View speedDisplay;
+    private Button useJoined2026;
     private Intent pendingMirror;
     private PeerPicker peers;
     private MapControls street;
@@ -42,8 +41,8 @@ public final class MainActivity extends Activity {
     private boolean visible, importing, starting;
     private String routeDescription="";
     private enum Output {
-        SPEED, GPX, STREET, HINTS, TEST;
-        boolean usesGps() { return this==SPEED || this==GPX || this==STREET; }
+        GPX, STREET, HINTS, TEST;
+        boolean usesGps() { return this==GPX || this==STREET; }
     }
     private static long routeEdit;
     static synchronized long beginRouteEdit(){return ++routeEdit;}
@@ -84,7 +83,7 @@ public final class MainActivity extends Activity {
         });
         setContentView(scroll);
         text(page,"500RR 路书",30,INK,true);
-        text(page,"2025 款 ZX500RR 原车仪表",15,MUTED,false);
+        text(page,"骑行导航与仪表投屏",15,MUTED,false);
 
         LinearLayout trip=card(page,"高德摩托导航");
         tripInfo=text(trip,"",15,MUTED,false);
@@ -95,26 +94,6 @@ public final class MainActivity extends Activity {
         Button report=button(shortcuts,"上次投屏",false,this::showLastShare);
         check.setLayoutParams(new LinearLayout.LayoutParams(0,-2,1));
         report.setLayoutParams(new LinearLayout.LayoutParams(0,-2,1));
-
-        LinearLayout speedBox=card(page,"GPS 测速仪");
-        speedDisplay=new View(this) {
-            @Override protected void onMeasure(int widthSpec,int heightSpec) {
-                int w=MeasureSpec.getSize(widthSpec);
-                setMeasuredDimension(w,w/2);
-            }
-            @Override protected void onDraw(Canvas canvas) {
-                Speedometer model=RideService.speedometer;
-                if (model!=null) model.draw(canvas,getWidth(),getHeight());
-            }
-        };
-        speedBox.addView(speedDisplay,new LinearLayout.LayoutParams(-1,-2));
-        text(speedBox,"用手机 GPS 测速，车速直接显示在仪表上。",15,MUTED,false);
-        speedSend=button(speedBox,"发送车速到仪表",true,()->requestStart(Output.SPEED,false));
-        speedPreview=button(speedBox,"仅在手机预览",false,()->{
-            if (RideService.speedometer!=null)
-                startService(new Intent(this,RideService.class).setAction(RideService.STOP));
-            else requestStart(Output.SPEED,true);
-        });
 
         runCard=card(page,"运行状态");
         activityInfo=text(runCard,"",17,INK,true);
@@ -135,8 +114,10 @@ public final class MainActivity extends Activity {
             ConnectionRecord.begin(this,ConnectionRecord.P2P);
             withPermissions(true,false,peers::scan);
         });
-        button(group,"查看连接记录",false,this::showConnectionRecord);
+        useJoined2026=button(group,"2026 款 500RR Wi-Fi（实验）",false,
+                ()->chooseJoinedWifi(JoinedWifi.Profile.ZX2026));
         LinearLayout mirrorBox=card(page,"投屏与关面板");
+        mirrorStart=button(mirrorBox,"开始投屏",true,()->requestMirror(false));
         rootSharing=new Switch(this);
         rootSharing.setText("使用 root 一键共享整屏");
         rootSharing.setChecked(directShareEnabled(this));
@@ -147,7 +128,6 @@ public final class MainActivity extends Activity {
         mirrorBox.addView(shareLandscape,new LinearLayout.LayoutParams(-1,-2));
         text(mirrorBox,"固定横屏需要悬浮窗权限。停止共享后恢复手机原方向。",15,MUTED,false);
         shareLandscape.setOnClickListener(v->chooseOverlayOption(shareLandscape,ShareStopControl.LANDSCAPE_PREFERENCE,LANDSCAPE_OVERLAY));
-        mirrorStart=button(mirrorBox,"发送高德原画面",true,()->requestMirror(false));
         mirrorTrial=button(mirrorBox,"无车试关面板 · 15 秒自动恢复",false,()->requestMirror(true));
         addTile=button(mirrorBox,"添加「500RR 投屏」快捷开关",false,this::addQuickTile);
         autoPanel=button(mirrorBox,"",false,this::chooseAutoPanel);
@@ -190,7 +170,9 @@ public final class MainActivity extends Activity {
         });
         navigate=button(gpx,"开始仪表路书导航",true,()->requestStart(Output.GPX,false));
         rehearsal=button(gpx,"无车验证熄屏定位",false,()->requestStart(Output.GPX,true));
-        pattern=button(card(extraTools,"仪表测试"),"发送动态测试图",false,()->requestStart(Output.TEST,false));
+        LinearLayout diagnostics=card(extraTools,"仪表测试与诊断");
+        button(diagnostics,"查看连接记录",false,this::showConnectionRecord);
+        pattern=button(diagnostics,"发送动态测试图",false,()->requestStart(Output.TEST,false));
         routeDescription=getPreferences(0).getString("route","");
         updateState();
     }
@@ -228,10 +210,11 @@ public final class MainActivity extends Activity {
     private void refreshDeparture() {
         tripInfo.setText(DepartureCheck.summary(this));
     }
-    private void chooseJoinedWifi() {
+    private void chooseJoinedWifi() { chooseJoinedWifi(JoinedWifi.Profile.ZX2025); }
+    private void chooseJoinedWifi(JoinedWifi.Profile profile) {
         peers.invalidate();
         ConnectionRecord.begin(this,ConnectionRecord.WIFI);
-        JoinedWifi.choose(this,s->{
+        JoinedWifi.choose(this,profile,s->{
             ConnectionRecord.noteStatus(this,s);
             message(s);
         },this::refreshDeparture);
@@ -365,7 +348,7 @@ public final class MainActivity extends Activity {
     }
     private void updateShareLabels() {
         boolean root=rootSharing.isChecked();
-        mirrorStart.setText(root ? "一键共享到仪表" : "发送高德原画面");
+        mirrorStart.setText(root ? "开始一键投屏" : "开始系统投屏");
         autoPanel.setText("从本页整屏投屏 · "+MirrorRide.AutoPanel.selected(this).label);
         shareHelp.setText(root
                 ? "共享整个手机画面，包括通知。在高德开始导航后，下拉点「500RR 投屏」。"
@@ -375,16 +358,6 @@ public final class MainActivity extends Activity {
         boolean working=RideService.active;
         boolean editable=!importing && !starting && !street.busy();
         boolean idle=!working && editable;
-        Speedometer speed=RideService.speedometer;
-        boolean measuring=working && speed!=null;
-        speedSend.setEnabled(idle || (editable && RideService.phoneSpeedPreview));
-        speedPreview.setEnabled(idle || measuring);
-        speedPreview.setText(measuring ? "结束测速" : "仅在手机预览");
-        speedDisplay.setVisibility(measuring ? View.VISIBLE : View.GONE);
-        if (measuring) {
-            speedDisplay.setContentDescription(speed.readableStatus());
-            speedDisplay.invalidate();
-        }
         mirrorStart.setEnabled(idle); mirrorTrial.setEnabled(idle);
         rootSharing.setEnabled(idle);
         shareLandscape.setEnabled(idle);
@@ -400,8 +373,9 @@ public final class MainActivity extends Activity {
                 "仅关面板可持续显示高德。按电源键锁屏会暂停地图，解锁后可继续共享。");
         boolean hasRoute=RideService.routeFile(this).isFile();
         routeInfo.setText(importing?"正在读取路线…":hasRoute?(routeDescription.isEmpty()?"路书已导入":routeDescription):"选择一条 GPX 轨迹或路线，沿线显示位置、方向和剩余距离。");
-        scan.setEnabled(idle || (editable && (RideService.phoneMapPreview || RideService.phoneSpeedPreview)));
+        scan.setEnabled(idle || (editable && RideService.phoneMapPreview));
         useJoined.setEnabled(scan.isEnabled());
+        useJoined2026.setEnabled(scan.isEnabled());
         pick.setEnabled(idle || (editable && RideService.phoneMapPreview));
         street.observe(idle,editable);
         navigate.setEnabled(idle&&hasRoute);rehearsal.setEnabled(idle);pattern.setEnabled(idle);
@@ -410,7 +384,7 @@ public final class MainActivity extends Activity {
         hints.setEnabled(idle);peek.setEnabled(idle);
         String line=RideService.status;
         GuideFrame g=GuideFrame.current();
-        if(working && !measuring && !RideService.lastMirror && g.navigation) line+="\n"+g.title+"  "+g.distance+"\n"+g.detail;
+        if(working && !RideService.lastMirror && g.navigation) line+="\n"+g.title+"  "+g.distance+"\n"+g.detail;
         activityInfo.setText(line);
         if (RideService.lastMirror) {
             String verb=RideService.lastTrial ? "已编码" : "已发送";
@@ -577,8 +551,7 @@ public final class MainActivity extends Activity {
     }
     private void requestStart(Output mode,boolean phone){
         if(mode==Output.GPX && !phone && !RideService.routeFile(this).isFile()){message("请先选择 GPX 路书");return;}
-        long previewId=!phone && ((mode==Output.SPEED && RideService.phoneSpeedPreview) ||
-                (mode==Output.STREET && RideService.phoneMapPreview)) ? RideService.previewId : 0;
+        long previewId=!phone && mode==Output.STREET && RideService.phoneMapPreview ? RideService.previewId : 0;
         withPermissions(!phone && !JoinedWifi.selected(this),mode.usesGps(),()->{
             if(phone){launch(mode,true,null,0);return;}
             message("正在核对所选仪表网络及本地接口…");
@@ -599,7 +572,7 @@ public final class MainActivity extends Activity {
         Intent start=new Intent(this,RideService.class)
                 .putExtra("nav",mode.usesGps()).putExtra("phone",phone).putExtra("mapHints",map)
                 .putExtra("width",m.widthPixels).putExtra("height",m.heightPixels)
-                .putExtra("speedometer",mode==Output.SPEED).putExtra("streets",streets);
+                .putExtra("streets",streets);
         if (streets) start.putExtra("offline",street.offline()).putExtra("zoom",street.zoom());
         if(attach)start.setAction(RideService.ATTACH).putExtra("previewId",previewId);
         if(route!=null){

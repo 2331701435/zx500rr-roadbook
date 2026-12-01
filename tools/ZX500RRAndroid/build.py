@@ -18,7 +18,7 @@ import zipfile
 
 
 APP = Path(__file__).resolve().parent
-DEFAULT_OUT = APP.parents[1] / "results" / "ZX500RR-Android-LSPosed-0.7.6.apk"
+DEFAULT_OUT = APP.parents[1] / "results" / "ZX500RR-Android-LSPosed-0.7.7.apk"
 ANDROID = "{http://schemas.android.com/apk/res/android}"
 EXE = ".exe" if os.name == "nt" else ""
 PASSWORD_ENV = "ZX500RR_BUILD_KEY_PASSWORD"
