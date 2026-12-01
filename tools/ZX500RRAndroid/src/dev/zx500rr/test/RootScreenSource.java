@@ -17,6 +17,7 @@ final class RootScreenSource implements InstrumentSession.VideoSource, AutoClose
     private final String apk;
     private final PowerManager power;
     private final KeyguardManager keyguard;
+    private final int landscapeRotation;
     private final Runnable onLocked;
     private boolean used;
     private volatile boolean closed;
@@ -30,6 +31,11 @@ final class RootScreenSource implements InstrumentSession.VideoSource, AutoClose
     }
 
     RootScreenSource(Context context, Runnable onLocked) {
+        this(context, onLocked, -1);
+    }
+
+    RootScreenSource(Context context, Runnable onLocked, int landscapeRotation) {
+        this.landscapeRotation = landscapeRotation;
         apk = context.getApplicationInfo().sourceDir;
         power = context.getSystemService(PowerManager.class);
         keyguard = context.getSystemService(KeyguardManager.class);
@@ -54,7 +60,8 @@ final class RootScreenSource implements InstrumentSession.VideoSource, AutoClose
         if (!unlocked()) throw new IOException("解锁手机后才能开始 Root 共享");
         // No executable is copied out to writable storage. Only the guard in our installed APK runs.
         String command = "export CLASSPATH='" + apk.replace("'", "'\\''")
-                + "'\nexec /system/bin/app_process /system/bin " + ScreenrecordGuard.class.getName();
+                + "'\nexec /system/bin/app_process /system/bin " + ScreenrecordGuard.class.getName()
+                + (landscapeRotation < 0 ? "" : " " + landscapeRotation);
         Process process;
         try { process = new ProcessBuilder("su", "-c", command).start(); }
         catch (IOException e) { throw new IOException("找不到可用的 su，请检查手机的 root 管理器", e); }
@@ -139,7 +146,7 @@ final class RootScreenSource implements InstrumentSession.VideoSource, AutoClose
         finally {
             try { process.getOutputStream().close(); } catch (IOException ignored) {}
             try {
-                if (!process.waitFor(2, TimeUnit.SECONDS)) process.destroyForcibly();
+                if (!process.waitFor(landscapeRotation < 0 ? 2 : 12, TimeUnit.SECONDS)) process.destroyForcibly();
             } catch (InterruptedException e) { process.destroyForcibly(); Thread.currentThread().interrupt(); }
         }
     }

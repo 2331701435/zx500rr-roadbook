@@ -4,12 +4,16 @@ import android.app.Activity;
 import android.app.KeyguardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.graphics.Point;
+import android.hardware.display.DisplayManager;
 import android.media.projection.MediaProjection;
 import android.media.projection.MediaProjectionManager;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.os.SystemClock;
+import android.view.Display;
+import android.view.Surface;
 import java.io.IOException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -38,6 +42,7 @@ final class MirrorRide implements InstrumentSession.VideoSource, AutoCloseable {
             context.getSharedPreferences("panel", Context.MODE_PRIVATE).edit().putInt("tileDelaySeconds", seconds).apply();
         }
     }
+    private static final long TILE_DELAY_MS = 5000, ROTATION_SETTLE_MS = 5000;
     static final long COUNTDOWN_MS = 8000, TRIAL_MS = 15000;
     private final Context context;
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -47,6 +52,7 @@ final class MirrorRide implements InstrumentSession.VideoSource, AutoCloseable {
     private volatile Segment current;
     private long nextPauseId;
     private final boolean trial;
+    private final int landscapeRotation;
     private final PowerManager power;
     private final KeyguardManager keyguard;
     private final Runnable dim = this::darken;
@@ -58,12 +64,15 @@ final class MirrorRide implements InstrumentSession.VideoSource, AutoCloseable {
     private long deadline;
     private String detail = "等待第一帧";
     private boolean hasPicture;
+    private long waitForLandscapeUntil;
+    private boolean landscapeConfirmed;
 
-    MirrorRide(Context context, Intent grant, boolean rootCapture, boolean trial, Listener listener) throws IOException {
+    MirrorRide(Context context, Intent grant, boolean rootCapture, boolean trial, boolean fromTile, Listener listener) throws IOException {
         this.context = context;
         this.trial = trial;
         this.rootCapture = rootCapture;
         this.listener = listener;
+        landscapeRotation = fromTile ? chooseLandscapeRotation() : -1;
         power = context.getSystemService(PowerManager.class);
         keyguard = context.getSystemService(KeyguardManager.class);
         if (!unlocked()) throw new IOException("请先解锁手机，再开始共享高德");
@@ -88,7 +97,7 @@ final class MirrorRide implements InstrumentSession.VideoSource, AutoCloseable {
         }
         Segment(Intent grant) throws IOException {
             pauseId = 0;
-            recorder = rootCapture ? new RootScreenSource(context, () -> observedLock(this)) : null;
+            recorder = rootCapture ? new RootScreenSource(context, () -> observedLock(this), landscapeRotation) : null;
             if (rootCapture) {
                 projection = null;
                 callback = null;
@@ -123,12 +132,15 @@ final class MirrorRide implements InstrumentSession.VideoSource, AutoCloseable {
             if (closed) return;
             if (rootCapture && !RideService.shareNoticeVisible(context)) { end("运行通知已关闭，整屏共享已停止"); return; }
             if (!unlocked()) screenOff();
+            else if (landscapeConfirmed && !isLockedLandscape()) {
+                end("横屏锁定已失效，已结束投屏并请求恢复面板"); return;
+            }
             if (!closed) main.postDelayed(this, 1500);
         }
     };
     boolean panelDark() { return panel == Panel.DARK; }
     Panel phase() { return panel; }
-    boolean mayToggle() { return hasPicture && !closed && !pausedForLock(); }
+    boolean mayToggle() { return hasPicture && !closed && !pausedForLock() && (landscapeRotation < 0 || landscapeConfirmed); }
     boolean usesRootCapture() { return rootCapture; }
     boolean pausedForLock() { return pauseId() != 0; }
     long pauseId() { Segment source = current; return source == null ? 0 : source.pauseId; }
@@ -153,6 +165,7 @@ final class MirrorRide implements InstrumentSession.VideoSource, AutoCloseable {
         old.lockObserved = true;
         setSegment(new Segment(++nextPauseId));
         hasPicture = false;
+        landscapeConfirmed = false;
         try { old.close(); }
         finally { restore("手机已锁屏，地图已暂停。解锁后可继续共享"); }
     }
@@ -178,15 +191,55 @@ final class MirrorRide implements InstrumentSession.VideoSource, AutoCloseable {
         }
         return detail;
     }
-    void firstPicture(boolean fromTile) {
+    private Display phoneDisplay() {
+        return context.getSystemService(DisplayManager.class).getDisplay(Display.DEFAULT_DISPLAY);
+    }
+    private int chooseLandscapeRotation() throws IOException {
+        Display display = phoneDisplay();
+        if (display == null) throw new IOException("未找到手机屏幕");
+        Point size = new Point();
+        display.getRealSize(size);
+        int current = display.getRotation();
+        if (size.x > size.y) return current;
+        return current == Surface.ROTATION_90 || current == Surface.ROTATION_270
+                ? Surface.ROTATION_0 : Surface.ROTATION_90;
+    }
+    private boolean isLockedLandscape() {
+        Display display = phoneDisplay();
+        if (display == null || display.getRotation() != landscapeRotation) return false;
+        Point size = new Point();
+        display.getRealSize(size);
+        return size.x > size.y;
+    }
+    private final Runnable awaitLandscape = new Runnable() {
+        @Override public void run() {
+            if (closed) return;
+            if (!unlocked()) { screenOff(); return; }
+            if (!listener.canDarken()) { end("仪表连接已结束，已取消关面板"); return; }
+            if (isLockedLandscape()) {
+                landscapeConfirmed = true;
+                beginCountdown(TILE_DELAY_MS, true);
+            } else if (SystemClock.elapsedRealtime() < waitForLandscapeUntil) {
+                main.postDelayed(this, 100);
+            } else end("手机未能切换到横屏，未关闭面板");
+        }
+    };
+    void firstPicture(boolean automaticPanel) {
         Segment source = current;
         if (hasPicture || closed || source == null || source.pauseId != 0 || !source.pictureSent) return;
         hasPicture = true;
-        if (fromTile) {
+        if (landscapeRotation >= 0) {
+            waitForLandscapeUntil = SystemClock.elapsedRealtime() + ROTATION_SETTLE_MS;
+            detail = "首帧已发送，正在确认横屏";
+            listener.panelChanged();
+            main.post(awaitLandscape);
+            return;
+        }
+        if (automaticPanel) {
             AutoPanel choice = AutoPanel.selected(context);
             if (!listener.canDarken()) { end("仪表连接已结束，已取消关面板"); return; }
             if (choice != AutoPanel.MANUAL) {
-                beginCountdown(choice.seconds * 1000L);
+                beginCountdown(choice.seconds * 1000L, false);
                 return;
             }
         }
@@ -234,9 +287,10 @@ final class MirrorRide implements InstrumentSession.VideoSource, AutoCloseable {
             restore("面板已请求恢复，可继续投屏");
             return;
         }
-        beginCountdown(COUNTDOWN_MS);
+        beginCountdown(COUNTDOWN_MS, false);
     }
-    private void beginCountdown(long delayMs) {
+    private void beginCountdown(long delayMs, boolean afterTileLandscape) {
+        final long confirmedAt = SystemClock.elapsedRealtime();
         if (!unlocked()) { screenOff(); return; }
         PanelController request = new PanelController(context);
         controller = request;
@@ -249,15 +303,17 @@ final class MirrorRide implements InstrumentSession.VideoSource, AutoCloseable {
                 main.post(() -> {
                     if (closed || controller != request) return;
                     if (!unlocked()) { screenOff(); return; }
+                    if (afterTileLandscape && !isLockedLandscape()) { end("未保持横屏，已取消关面板"); return; }
                     try {
                         // A foreground navigation activity may otherwise reach its normal idle timeout.
                         // This flag does not wake a sleeping device or change lock-screen settings.
                         interactive = power.newWakeLock(PowerManager.SCREEN_BRIGHT_WAKE_LOCK, "ZX500RR:MirrorPanel");
                         interactive.acquire();
                         panel = Panel.COUNTDOWN;
-                        deadline = SystemClock.elapsedRealtime() + delayMs;
+                        long now = SystemClock.elapsedRealtime();
+                        deadline = (afterTileLandscape ? confirmedAt : now) + delayMs;
                         listener.panelChanged();
-                        main.postDelayed(dim, delayMs);
+                        main.postDelayed(dim, Math.max(0, deadline - now));
                     } catch (RuntimeException e) { panelError(request, e); }
                 });
             } catch (Exception e) { main.post(() -> panelError(request, e)); }
@@ -268,6 +324,7 @@ final class MirrorRide implements InstrumentSession.VideoSource, AutoCloseable {
         if (closed || request == null || panel != Panel.COUNTDOWN) return;
         if (!unlocked()) { screenOff(); return; }
         if (!listener.canDarken()) { end("仪表连接已结束，已取消关面板"); return; }
+        if (landscapeRotation >= 0 && !isLockedLandscape()) { end("未保持横屏，已取消关面板"); return; }
         panel = Panel.SWITCHING;
         detail = "正在关闭手机面板";
         listener.panelChanged();
@@ -305,6 +362,7 @@ final class MirrorRide implements InstrumentSession.VideoSource, AutoCloseable {
         }
     }
     private void restore(String status) {
+        main.removeCallbacks(awaitLandscape);
         main.removeCallbacks(dim);
         main.removeCallbacks(checkPanel);
         main.removeCallbacks(trialEnd);

@@ -191,7 +191,7 @@ public final class RideService extends Service implements LocationListener {
             if (mirrorMode) {
                 mirrorId=SystemClock.elapsedRealtimeNanos();
                 Intent grant = intent.getParcelableExtra("projectionGrant");
-                mirror = new MirrorRide(this, grant, rootCapture, phoneOnly, new MirrorRide.Listener() {
+                mirror = new MirrorRide(this, grant, rootCapture, phoneOnly, tileSession, new MirrorRide.Listener() {
                     public void panelChanged() {
                         if (generation == token && active)
                             getSystemService(NotificationManager.class).notify(NOTIFICATION, notice());
@@ -213,7 +213,8 @@ public final class RideService extends Service implements LocationListener {
                 intent.removeExtra("projectionGrant");
                 SharedPreferences preferences = getSharedPreferences(MainActivity.class.getSimpleName(), MODE_PRIVATE);
                 boolean showStop = rootCapture && preferences.getBoolean(ShareStopControl.PREFERENCE, false);
-                boolean landscape = preferences.getBoolean(ShareStopControl.LANDSCAPE_PREFERENCE, false);
+                // The root recorder owns the tile rotation lease; the overlay remains optional for manual sharing.
+                boolean landscape = !tileSession && preferences.getBoolean(ShareStopControl.LANDSCAPE_PREFERENCE, false);
                 if (showStop || landscape) {
                     floatingStop = new ShareStopControl(this, () -> {
                         if (landscape && generation == token && active)

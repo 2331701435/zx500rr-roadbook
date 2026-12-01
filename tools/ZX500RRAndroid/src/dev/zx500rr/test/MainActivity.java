@@ -143,7 +143,7 @@ public final class MainActivity extends Activity {
         mirrorBox.addView(rootSharing,new LinearLayout.LayoutParams(-1,-2));
         shareHelp=text(mirrorBox,"",15,MUTED,false);
         shareLandscape=new Switch(this);
-        shareLandscape.setText("投屏期间固定横屏");
+        shareLandscape.setText("从本页投屏时固定横屏");
         mirrorBox.addView(shareLandscape,new LinearLayout.LayoutParams(-1,-2));
         text(mirrorBox,"固定横屏需要悬浮窗权限。停止共享后恢复手机原方向。",15,MUTED,false);
         shareLandscape.setOnClickListener(v->chooseOverlayOption(shareLandscape,ShareStopControl.LANDSCAPE_PREFERENCE,LANDSCAPE_OVERLAY));
@@ -366,7 +366,7 @@ public final class MainActivity extends Activity {
     private void updateShareLabels() {
         boolean root=rootSharing.isChecked();
         mirrorStart.setText(root ? "一键共享到仪表" : "发送高德原画面");
-        autoPanel.setText("整屏投到仪表 · "+MirrorRide.AutoPanel.selected(this).label);
+        autoPanel.setText("从本页整屏投屏 · "+MirrorRide.AutoPanel.selected(this).label);
         shareHelp.setText(root
                 ? "共享整个手机画面，包括通知。在高德开始导航后，下拉点「500RR 投屏」。"
                 : "用系统选择器共享画面。可选单应用时，选择最近任务中正在导航的那张高德地图。");
